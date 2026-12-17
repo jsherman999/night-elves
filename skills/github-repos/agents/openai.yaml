@@ -1,0 +1,3 @@
+interface:
+  display_name: "GitHub Repositories"
+  short_description: "Find and verify public repos for the configured owner"
