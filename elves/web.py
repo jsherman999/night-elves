@@ -144,14 +144,38 @@ def result_text(cfg: dict, t) -> str | None:
     return text[:MAX_RESULT] + ("\n\n[cut short; the rest is in the file]"
                                 if len(text) > MAX_RESULT else "")
 
-def task_detail(cfg: dict, conn, tid: int) -> dict:
+def agent_window_notice(cfg: dict, task, now: datetime) -> str:
+    """Explain when an otherwise due agent task must wait for an execution window.
+
+    Check all configured choices. An open window does not guarantee remaining quota.
+    """
+    if (task["tier"] != "agent" or task["status"] != "queued" or task["pending_review"]
+            or not task["run_after"] or task["run_after"] > db.iso(now)):
+        return ""
+    for offset in range(24):
+        hour = (now.hour + offset) % 24
+        def in_hours(name):
+            c = cfg["backends"].get(name)
+            return bool(c and c.get("enabled", True) and policy.in_window(c.get("window"), hour))
+        route = policy.agent_route(task, cfg, in_hours)
+        if route:
+            if not offset:
+                return ""
+            return (f"Waiting for {route.executor}. Its next run window opens at {hour:02d}:00 "
+                    "on the Studio. Run now still respects this window.")
+    return ""
+
+def task_detail(cfg: dict, conn, task) -> dict:
     """What a task's page shows about its runs: ledger lines, log lines, the manager's plan."""
+    tid = task["id"]
     plan = Path(cfg["paths"]["work"]) / f"{tid}.plan.md"
     try:
         text = plan.read_text(errors="replace").partition("\n")[2].strip()  # after its mark
     except OSError:
         text = ""
-    return {"calls": dash.task_calls(conn, tid), "log": dash.task_log(cfg, tid), "plan": text}
+    notice = agent_window_notice(cfg, task, datetime.now().astimezone())
+    return {"calls": dash.task_calls(conn, tid), "log": dash.task_log(cfg, tid), "plan": text,
+            "window_notice": notice}
 
 def act(cfg: dict, conn, tid: int, d: dict) -> str:
     """One change to a task from the web: save (edit fields), now, cancel, retry, archive,
@@ -188,12 +212,8 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
                 if action == "archive" else f"#{tid} is back on the recent list")
     if action == "now":
         db.change(conn, tid, ("queued",), run_after=db.iso())
-        t, now = db.get(conn, tid), datetime.now()
-        r = policy.agent_route(t, cfg, lambda b: b in cfg["backends"]) if t["tier"] == "agent" else None
-        window = cfg["backends"][r.executor].get("window") if r else None
-        if window and not policy.in_window(window, now.hour):
-            return f"#{tid} will start at {window[0]:02d}:00, when agent tasks may run"
-        return f"#{tid} will start within a minute"
+        notice = agent_window_notice(cfg, db.get(conn, tid), datetime.now().astimezone())
+        return f"#{tid} is due. {notice}" if notice else f"#{tid} is due. The queue checks within a minute."
     if action != "save":
         raise ValueError(f"unknown action {action!r}")
     fields = {k: d[k] for k in ("prompt", "tier", "priority", "criteria", "push_target") if k in d}
@@ -414,7 +434,7 @@ def make_handler(cfg: dict, token: str | None):
                 raw = parse_qs(u.query).get("raw", [""])[0] == "1"
                 shots = attachments.work_images(cfg, t["id"]) if t["tier"] == "agent" else []
                 return self._send(200, pages.task(
-                    t, self._result(t), msg, raw, shots, use, task_detail(cfg, conn, t["id"]),
+                    t, self._result(t), msg, raw, shots, use, task_detail(cfg, conn, t),
                     guide.read(cfg, t["id"])), HTML)
             finally:
                 conn.close()
@@ -599,7 +619,7 @@ def make_view_handler(cfg: dict, token: str):
                         return self._send(404, "no such task", "text/plain")
                     return self._send(200, pages.task(
                         t, result_text(cfg, t), usage=db.usage(conn, [t["id"]]).get(t["id"]),
-                        detail=task_detail(cfg, conn, t["id"]), readonly=True,
+                        detail=task_detail(cfg, conn, t), readonly=True,
                         elsewhere=cfg["web"].get("public_url", "")), HTML)
                 d = dash.gather(cfg, conn)
             finally:

@@ -334,7 +334,9 @@ resets unsaved changes. Save edits before selecting **Run now**.
 While a task runs or approaches its scheduled time, the page refreshes every
 30 seconds when visible and near the top. Editing pauses refresh. During a
 retry, **Previous attempt** contains the earlier result and **Read feedback**
-opens the review notes. The run record lists model calls, timing, tokens,
+opens the review notes. If a due agent task must wait for a model's run
+window, the page shows which backend can run next and when its window
+opens. The run record lists model calls, timing, tokens,
 costs, any plan and relevant log lines.
 
 **Add instructions** appends a dated note to a queued task. For a finished

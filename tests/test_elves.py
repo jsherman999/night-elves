@@ -1187,7 +1187,7 @@ class DashboardTests(Base):
             f"nightly:   #{tid} -> failed: local_agent: exit 1: first line",
             "nightly: rest of that error"])
         t = db.get(self.conn, tid)
-        detail = web.task_detail(self.cfg, self.conn, tid)
+        detail = web.task_detail(self.cfg, self.conn, t)
         page = pages.task(t, None, detail=detail)
         for part in ("Model calls", "<b>codex</b> review", "inv.py ignores --low",
                      "rest of that error", "name=action value=resubmit", "name=action value=guide",
@@ -1245,6 +1245,27 @@ class DashboardTests(Base):
         self.assertIn("Add these instructions", pages.task(t, None, detail=detail))
         with self.assertRaises(ValueError):  # not while a run is working on it
             web.act(self.cfg, self.conn, self.busy, {"action": "resubmit", "extra": "x"})
+
+    def test_explains_the_next_agent_window_after_a_stalled_retry(self):
+        self.cfg["roles"]["local_agent"] = "studio"
+        self.cfg["backends"]["studio"] = {"type": "command"}
+        now = datetime(2026, 12, 17, 18, 0, tzinfo=timezone.utc)
+        task = dict(db.get(self.conn, self.busy), status="queued", run_after=db.iso(now))
+        def notice():
+            return web.agent_window_notice(self.cfg, task, now)
+        self.assertEqual(notice(), "")
+        task.update(attempts=1, timeouts=1)
+        self.assertIn("claude_agent", notice())
+        self.assertIn("01:00", notice())
+        self.assertIn("Waiting for claude_agent", pages.task(task, None, detail={"window_notice": notice()}))
+        self.cfg["roles"]["agent"] = ["claude_agent", "second"]
+        self.cfg["backends"]["second"] = {"type": "command", "window": [20, 23]}
+        self.assertIn("20:00", notice())
+        self.cfg["backends"]["second"]["window"] = [16, 23]
+        self.assertEqual(notice(), "")
+        task.update(pending_review="check saved output")
+        self.cfg["roles"]["agent"] = "claude_agent"
+        self.assertEqual(notice(), "")
 
     def test_task_distinguishes_older_results_during_retries(self):
         tid = self.busy

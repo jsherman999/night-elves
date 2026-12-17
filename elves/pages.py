@@ -340,7 +340,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     if status == "queued":
         facts.append(("Scheduled", f"{local(t['run_after']):%a %b %d %H:%M}" if t["run_after"] else "Nightly run"))
     if t["backend"]:
-        facts.append(("Backend", t["backend"]))
+        facts.append(("Last backend" if status == "queued" else "Backend", t["backend"]))
     if "needs" in keys and t["needs"]:
         facts.append(("Sized up as", t["needs"]))
     if t["attempts"]:
@@ -354,6 +354,9 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
             + "".join(f"<div><dt>{e(k)}</dt><dd>{e(str(v))}</dd></div>" for k, v in facts) + "</dl>")
     if status not in ("queued", *db.ACTIVE):
         head += f"<div class=stats>{usage_line(t, usage)}</div>"
+    notice = (detail or {}).get("window_notice")
+    if notice and notice not in (msg or ""):
+        head += f"<p class=msg>{e(notice)}</p>"
     if t["last_error"]:
         previous = status in db.ACTIVE
         error = t["last_error"]
@@ -460,7 +463,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     refresh = ""
     if guide and guide["state"] == "pending":
         refresh = " data-refresh=6"
-    elif status in db.ACTIVE or (status == "queued" and t["run_after"] and
+    elif status in db.ACTIVE or (not notice and status == "queued" and t["run_after"] and
                                  local(t["run_after"]).timestamp() <= datetime.now().timestamp() + 60):
         refresh = " data-refresh=30"
     body = (f"<div class=task{refresh}>{head}<div class=tp><div class=stack>{''.join(main)}</div>"
