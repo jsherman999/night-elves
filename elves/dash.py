@@ -426,7 +426,8 @@ def _items(rows, task_ref, empty: str, note: str) -> str:
             f"<th>Last call<th>Task prompt</tr>{''.join(out)}"
             f"<tr><td class=n><b>{e(_money(total))}</b></td><td colspan=4><b>total</b></td></tr></table></div>")
 
-def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = True) -> str:
+def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = True,
+           sign_out: bool = True) -> str:
     """links: this is the full site, with the queue to go back to (the view-only server has
     none). tasks: whether task numbers link to task pages."""
     st, now, names = d["state"], d["now"], d["names"]
@@ -592,7 +593,7 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
                 f"aria-label='Filter log lines'>{logs}</div>"
                 "<p class=hint>The page reloads every minute while it is in front, scrolled to the top "
                 "and the log filter is empty.</p>")
-    if not links:
+    if not links and sign_out:
         body.append("<form method=post action=/logout><button class=quiet style='max-width:12em'>"
                     "Sign out</button></form>")
     body.append("".join(dialogs))

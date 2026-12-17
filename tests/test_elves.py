@@ -1243,6 +1243,29 @@ class DashboardTests(Base):
         with self.assertRaises(ValueError):  # not while a run is working on it
             web.act(self.cfg, self.conn, self.busy, {"action": "resubmit", "extra": "x"})
 
+    def test_direct_dashboard_reads_require_the_configured_lan_and_host(self):
+        from email.message import Message
+        subnet = web._view_subnet("192.168.40.0/24")
+        self.assertIsNotNone(subnet)
+        for bad in ("", "0.0.0.0/0", "192.168.40.3/24", "100.64.0.0/10", "bad", True):
+            with mock.patch("builtins.print"):
+                self.assertIsNone(web._view_subnet(bad))
+        def direct(peer="192.168.40.20", local="192.168.40.2", host="studio.local:8378", extra=None):
+            headers = Message()
+            headers["Host"] = host
+            if extra:
+                headers[extra] = "192.168.40.30"
+            return web._direct_lan(subnet, peer, (local, 8378), headers, "Studio.local")
+        self.assertTrue(direct())
+        self.assertTrue(direct(host="192.168.40.2:8378"))
+        for other in ("192.168.41.20", "127.0.0.1", "100.64.0.2", "10.0.0.1", "::1"):
+            self.assertFalse(direct(peer=other))
+            self.assertFalse(direct(local=other))
+        for host in ("external.example:8378", "studio.local:8377", "192.168.40.3:8378"):
+            self.assertFalse(direct(host=host))
+        for header in ("Host", "X-Forwarded-For", "X-Real-IP", "Forwarded"):
+            self.assertFalse(direct(extra=header))
+
     def test_served_to_the_signed_in_and_read_only_to_the_lan(self):
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *a, **k):
@@ -1251,6 +1274,7 @@ class DashboardTests(Base):
         def start(handler):
             srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
             self.addCleanup(srv.shutdown)
             base = f"http://127.0.0.1:{srv.server_port}"
             def call(path, data=None, headers=None):
@@ -1278,6 +1302,28 @@ class DashboardTests(Base):
             lan = start(web.make_view_handler(self.cfg, "view-token-1234"))
             self.assertIn("View token", lan("/")[1])
             self.assertIn("View token", lan("/dashboard")[1])
+            # Loopback simulates the trusted LAN for this disposable server only.
+            import ipaddress
+            with mock.patch.object(web, "_view_subnet", return_value=ipaddress.ip_network("127.0.0.0/8")):
+                direct = start(web.make_view_handler(self.cfg, "view-token-1234"))
+            for path in ("/", "/dashboard"):
+                code, page, h = direct(path)
+                self.assertEqual(code, 200)
+                self.assertIn("Show only lines containing", page)
+                self.assertNotIn("View token", page)
+                self.assertNotIn("Sign out", page)
+                self.assertNotIn("Set-Cookie", h)
+            self.assertIn("How a task is worked", direct("/workflow")[1])
+            self.assertIn("Log lines for this task", direct(f"/t/{self.done}")[1])
+            self.assertNotIn("<form", direct(f"/t/{self.done}")[1])
+            self.assertIn("View token", direct("/", headers={"Host": "other.example:8378"})[1])
+            self.assertIn("View token", direct("/", headers={"Forwarded": "for=127.0.0.1"})[1])
+            self.assertEqual(direct("/tasks", b"prompt=x", form)[0], 404)
+            self.assertEqual(direct(f"/tasks/{self.done}", b"action=retry", form)[0], 404)
+            self.assertEqual(direct("/dashboard.json")[0], 404)
+            self.assertEqual(direct(f"/t/{self.done}/f/1")[0], 404)
+            self.assertEqual(main("/dashboard")[0], 303)
+            self.assertEqual(db.get(self.conn, self.done)["status"], "done")
             self.assertEqual(lan("/login", b"token=s3cret-token-123456", form)[0], 401)  # not the main one
             code, _, h = lan("/login", b"token=view-token-1234", form)
             self.assertEqual(code, 303)
@@ -1285,6 +1331,7 @@ class DashboardTests(Base):
             seen = h["Set-Cookie"].split(";")[0]
             code, page, _ = lan("/dashboard", headers={"Cookie": seen})
             self.assertEqual(code, 200)
+            self.assertIn("Sign out", page)
             self.assertIn("night-elves dashboard", page)
             # A task's page is there to read, with nothing to press; not without signing in.
             self.assertIn(f"href=/t/{self.done}>", page)

@@ -43,6 +43,7 @@ DEFAULTS = {
             "public_url": "",  # e.g. the Tailscale address; digests link each result there
             # The dashboard alone, read-only, for the local network: off while view_port is 0.
             "view_host": "0.0.0.0", "view_port": 0, "view_token_env": "ELVES_VIEW_TOKEN",
+            "view_lan_subnet": "",  # optional private IPv4 subnet for direct read-only access
             "view_tasks": True},  # whether that listener also shows a task's page, read-only
     "notify": {"argv": []},
 }

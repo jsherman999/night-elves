@@ -6,7 +6,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
-import threading
+import ipaddress, socket, threading
 from . import attachments, dash, db, guide, pages, policy, when, workflow
 
 MAX_BODY = 64 * 1024
@@ -506,6 +506,39 @@ def make_handler(cfg: dict, token: str):
             print(f"{self.address_string()} {line}", flush=True)
     return Handler
 
+def _view_subnet(value):
+    """An invalid setting leaves the dashboard behind its usual sign-in."""
+    if not value:
+        return None
+    if isinstance(value, str) and "/" in value:
+        try:
+            net = ipaddress.IPv4Network(value)
+        except ValueError:
+            pass
+        else:
+            if any(net.subnet_of(ipaddress.IPv4Network(block)) for block in
+                   ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+                return net
+    print("Invalid web.view_lan_subnet. Keeping dashboard sign-in for all clients.", flush=True)
+    return None
+
+
+def _direct_lan(subnet, peer, local, headers, hostname):
+    """Check both ends of the actual socket. Never trust a proxy's claimed source."""
+    if subnet is None or any(h in headers for h in ("Forwarded", "X-Forwarded-For", "X-Real-IP")):
+        return False
+    address, port = local[:2]
+    if ipaddress.ip_address(peer) not in subnet or ipaddress.ip_address(address) not in subnet:
+        return False
+    # Limit cookie-free reads to the Studio's own names and address.
+    hosts = headers.get_all("Host", [])
+    if len(hosts) != 1:
+        return False
+    host = hosts[0].lower()
+    names = {address, hostname.lower(), hostname.split(".")[0].lower() + ".local"}
+    return any(host == f"{name}:{port}" or (port == 80 and host == name) for name in names)
+
+
 def make_view_handler(cfg: dict, token: str):
     """The dashboard and nothing else, read-only, for the local network. It has its own token,
     so the one that can queue work (and so run agents) never crosses the LAN unencrypted: this
@@ -513,6 +546,8 @@ def make_view_handler(cfg: dict, token: str):
     session = hmac.new(token.encode(), b"night-elves view session", hashlib.sha256).hexdigest()
     name = COOKIE + "_view"
     tasks = bool(cfg["web"].get("view_tasks", True))
+    subnet = _view_subnet(cfg["web"].get("view_lan_subnet"))
+    hostname = socket.gethostname()
 
     class View(BaseHTTPRequestHandler):
         def _send(self, code, body, ctype=HTML, headers=()):
@@ -544,7 +579,9 @@ def make_view_handler(cfg: dict, token: str):
             m = re.fullmatch(r"/t/(\d+)", path) if tasks else None
             if path not in ("/", "/dashboard", "/workflow") and not m:
                 return self._send(404, "not found", "text/plain")
-            if not self._signed_in():
+            direct = _direct_lan(subnet, self.client_address[0], self.connection.getsockname(),
+                                 self.headers, hostname)
+            if not direct and not self._signed_in():
                 return self._send(200, dash.login())
             if path == "/workflow":
                 return self._send(200, workflow.render(cfg, links=False))
@@ -561,7 +598,7 @@ def make_view_handler(cfg: dict, token: str):
                 d = dash.gather(cfg, conn)
             finally:
                 conn.close()
-            self._send(200, dash.render(d, links=False, tasks=tasks))
+            self._send(200, dash.render(d, links=False, tasks=tasks, sign_out=not direct))
 
         def do_POST(self):
             path = urlparse(self.path).path

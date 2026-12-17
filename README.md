@@ -282,13 +282,22 @@ echo "export ELVES_VIEW_TOKEN=$(openssl rand -base64 12)" >> ~/.night-elves/env
 That listener speaks plain http, so it has a token of its own
 (`ELVES_VIEW_TOKEN`, at least 12 characters, not the main one): what crosses the
 LAN unencrypted can only read the dashboard, while the token that can queue
-work, and so run agents, stays on loopback and Tailscale. The page shows the
-start of each task's prompt and the logs, so it still asks for the sign-in.
+work, and so run agents, stays on loopback and Tailscale. By default every
+viewer signs in. The dashboard includes prompt excerpts and logs.
 A task's number opens its page there too, to read only: the prompt, the model
 calls, the log lines and the result, with no files and nothing to press.
 `view_tasks = false` leaves that out, and the address then shows the dashboard
 alone. Queueing, changing and resubmitting tasks, and asking for a guide, are
 at the Tailscale address only.
+
+For a trusted home network, set `view_lan_subnet = "192.168.40.0/24"`
+in the existing `[web]` section using your own private IPv4 subnet. Restart
+`com.nightelves.web`. Every device on that subnet can then read the dashboard
+and enabled task pages without a token. Use the Mac's local hostname or its
+LAN address with the view port. Both ends of the connection must be inside
+the subnet. The main queue still requires its own login. Keep the separate
+view token configured for all other connections. Remove `view_lan_subnet`
+and restart the web service to require sign-in everywhere.
 
 ### A task's page, resubmitting, and Guide / fix
 
