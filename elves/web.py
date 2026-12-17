@@ -213,9 +213,11 @@ def task_json(t) -> dict:
     d = {k: t[k] for k in t.keys() if k not in ("images", "pending_review")}
     return {**d, "files": attachments.files(t)}
 
-def make_handler(cfg: dict, token: str):
+def make_handler(cfg: dict, token: str | None):
     # The browser cookie is derived from the token, so changing the token signs every browser out.
-    session = hmac.new(token.encode(), b"night-elves web session", hashlib.sha256).hexdigest()
+    # The LAN listener reuses the queue routes without any main-site credentials.
+    session = (hmac.new(token.encode(), b"night-elves web session", hashlib.sha256).hexdigest()
+               if token else None)
     results = Path(cfg["paths"]["results"]).expanduser().resolve()
     max_upload = int(cfg["web"].get("max_upload_mb", 2048)) * 2**20
 
@@ -240,11 +242,15 @@ def make_handler(cfg: dict, token: str):
             self._send(303, "", "text/plain", [("Location", where)] + ([("Set-Cookie", cookie)] if cookie else []))
 
         def _token_ok(self, supplied: str | None) -> bool:
+            if not token:
+                return False
             bearer = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
             return any(s and hmac.compare_digest(s.encode(), token.encode())
                        for s in (bearer, supplied))
 
         def _cookie_ok(self) -> bool:
+            if not session:
+                return False
             jar = SimpleCookie()
             try:
                 jar.load(self.headers.get("Cookie", ""))
@@ -277,6 +283,8 @@ def make_handler(cfg: dict, token: str):
             """Form fields or a JSON object; with `staged`, a multipart/form-data upload whose
             files are streamed into it."""
             n = int(self.headers.get("Content-Length") or 0)
+            if n < 0:
+                raise ValueError("negative body length")
             if staged is not None:
                 if n > max_upload:
                     raise ValueError(f"the upload is over {max_upload // 2**20} MB")
@@ -338,11 +346,12 @@ def make_handler(cfg: dict, token: str):
                        [("Cache-Control", "private, max-age=60"),
                         ("X-Content-Type-Options", "nosniff")])
 
-        def do_GET(self):
+        def do_GET(self, *, lan=False):
+            browser = lan or self._cookie_ok()
             u = urlparse(self.path)
             msg = parse_qs(u.query).get("m", [None])[0]
             if w := WORK_PATH.match(u.path):
-                if not self._cookie_ok():
+                if not browser:
                     return self._redirect("/")
                 return self._work_image(int(w.group(1)), w.group(2))
             m = TASK_PATH.match(u.path) or FILE_PATH.match(u.path)
@@ -350,7 +359,7 @@ def make_handler(cfg: dict, token: str):
                 return self._send(200, ICON.read_bytes(), "image/png",
                                   [("Cache-Control", "public, max-age=86400")])
             if u.path == "/":
-                if not self._cookie_ok():
+                if not browser:
                     return self._send(200, pages.login(), HTML)
                 conn = db.connect(cfg["paths"]["db"])
                 try:
@@ -361,16 +370,16 @@ def make_handler(cfg: dict, token: str):
                     rows = db.list_tasks(conn, limit=300)
                     use = db.usage(conn, [t["id"] for t in [*rows, *(old or []),
                                                             *(t for t, _ in found or [])]])
-                    return self._send(200, pages.home(rows, msg, use, q, found, old), HTML)
+                    return self._send(200, pages.home(rows, msg, use, q, found, old, lan=lan), HTML)
                 finally:
                     conn.close()
             if u.path == "/workflow":  # the flowcharts of how a task is worked
-                if not self._cookie_ok():
+                if not browser:
                     return self._redirect("/")
                 return self._send(200, workflow.render(cfg), HTML)
             if u.path in ("/dashboard", "/dashboard.json"):
                 as_json = u.path.endswith(".json")
-                if not (self._token_ok(None) if as_json else self._cookie_ok()):
+                if not (lan or (self._token_ok(None) if as_json else browser)):
                     return self._send(401, {"error": "unauthorized"}) if as_json else self._redirect("/")
                 conn = db.connect(cfg["paths"]["db"])
                 try:
@@ -378,12 +387,12 @@ def make_handler(cfg: dict, token: str):
                 finally:
                     conn.close()
                 return (self._send(200, dash.to_json(d)) if as_json
-                        else self._send(200, dash.render(d, msg=msg), HTML))
+                        else self._send(200, dash.render(d, msg=msg, sign_out=not lan), HTML))
             if u.path == "/tasks" or (m and m.group(1) == "tasks"):
-                if not self._token_ok(None):
+                if not (lan or self._token_ok(None)):
                     return self._send(401, {"error": "unauthorized"})
             elif m:
-                if not self._cookie_ok():
+                if not browser:
                     return self._redirect("/")
             else:
                 return self._send(404, {"error": "not found"})
@@ -410,17 +419,17 @@ def make_handler(cfg: dict, token: str):
             finally:
                 conn.close()
 
-        def do_POST(self):
+        def do_POST(self, *, lan=False):
             u = urlparse(self.path)
             if not (self._multipart() and u.path == "/tasks"):
-                return self._post(u, None)
-            if not self._authed():  # before reading what may be a big upload
+                return self._post(u, None, lan)
+            if not lan and not self._authed():  # before reading what may be a big upload
                 self.close_connection = True
                 return self._send(401, BAD_TOKEN)
             with attachments.Staged(cfg) as staged:
-                return self._post(u, staged)
+                return self._post(u, staged, lan)
 
-        def _post(self, u, staged):
+        def _post(self, u, staged, lan):
             self.parts = []
             try:
                 d = self._body(staged)
@@ -440,7 +449,7 @@ def make_handler(cfg: dict, token: str):
             conn = db.connect(cfg["paths"]["db"])
             try:
                 if u.path == "/tasks":
-                    if not self._authed(d.get("token")):
+                    if not lan and not self._authed(d.get("token")):
                         return self._send(401, BAD_TOKEN)
                     try:
                         text, priority, tier, at, refs = parse_inline(str(d.get("prompt", "")))
@@ -467,7 +476,7 @@ def make_handler(cfg: dict, token: str):
                     return self._send(201, {"id": tid, "status": "queued", "run_after": after,
                                             "files": nfiles, "message": msg})
                 if m and m.group(1) == "tasks":
-                    if not self._authed(d.get("token")):
+                    if not lan and not self._authed(d.get("token")):
                         return self._send(401, {"error": "unauthorized"})
                     tid = int(m.group(2))
                     try:
@@ -525,12 +534,13 @@ def _view_subnet(value):
 
 def _direct_lan(subnet, peer, local, headers, hostname):
     """Check both ends of the actual socket. Never trust a proxy's claimed source."""
-    if subnet is None or any(h in headers for h in ("Forwarded", "X-Forwarded-For", "X-Real-IP")):
+    if subnet is None or any(h.lower().startswith("x-forwarded-") or
+                             h.lower() in ("forwarded", "x-real-ip") for h in headers):
         return False
     address, port = local[:2]
     if ipaddress.ip_address(peer) not in subnet or ipaddress.ip_address(address) not in subnet:
         return False
-    # Limit cookie-free reads to the Studio's own names and address.
+    # Limit cookie-free access to the Studio's own names and address.
     hosts = headers.get_all("Host", [])
     if len(hosts) != 1:
         return False
@@ -540,25 +550,20 @@ def _direct_lan(subnet, peer, local, headers, hostname):
 
 
 def make_view_handler(cfg: dict, token: str):
-    """The dashboard and nothing else, read-only, for the local network. It has its own token,
-    so the one that can queue work (and so run agents) never crosses the LAN unencrypted: this
-    listener speaks plain http, and its cookie is one that plain http will carry."""
+    """The view token only grants read access. Queue access requires a direct LAN connection
+    on every request and an explicit opt-in. Never issue a control cookie on this listener."""
     session = hmac.new(token.encode(), b"night-elves view session", hashlib.sha256).hexdigest()
     name = COOKIE + "_view"
     tasks = bool(cfg["web"].get("view_tasks", True))
     subnet = _view_subnet(cfg["web"].get("view_lan_subnet"))
     hostname = socket.gethostname()
 
-    class View(BaseHTTPRequestHandler):
-        def _send(self, code, body, ctype=HTML, headers=()):
-            data = body if isinstance(body, bytes) else body.encode()
-            self.send_response(code)
-            for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))),
-                         ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
-                         *((("Content-Security-Policy", CSP),) if ctype == HTML else ()), *headers):
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(data)
+    controls = subnet is not None and cfg["web"].get("view_lan_control") is True
+
+    class View(make_handler(cfg, None)):
+        def _direct(self):
+            return _direct_lan(subnet, self.client_address[0], self.connection.getsockname(),
+                               self.headers, hostname)
 
         def _signed_in(self) -> bool:
             jar = SimpleCookie()
@@ -569,22 +574,23 @@ def make_view_handler(cfg: dict, token: str):
             m = jar.get(name)
             return bool(m) and hmac.compare_digest(m.value.encode(), session.encode())
 
-        def _cookie(self, value: str, max_age: int) -> tuple[str, str]:
+        def _view_cookie(self, value: str, max_age: int) -> tuple[str, str]:
             return ("Set-Cookie", f"{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict")
 
         def do_GET(self):
+            direct = self._direct()
+            if controls and direct:
+                return super().do_GET(lan=True)
             path = urlparse(self.path).path
             if path in ICON_PATHS:
                 return self._send(200, ICON.read_bytes(), "image/png")
             m = re.fullmatch(r"/t/(\d+)", path) if tasks else None
             if path not in ("/", "/dashboard", "/workflow") and not m:
                 return self._send(404, "not found", "text/plain")
-            direct = _direct_lan(subnet, self.client_address[0], self.connection.getsockname(),
-                                 self.headers, hostname)
             if not direct and not self._signed_in():
-                return self._send(200, dash.login())
+                return self._send(200, dash.login(), HTML)
             if path == "/workflow":
-                return self._send(200, workflow.render(cfg, links=False))
+                return self._send(200, workflow.render(cfg, links=False), HTML)
             conn = db.connect(cfg["paths"]["db"])
             try:
                 if m:  # one task, to read: nothing here can change or queue anything
@@ -594,28 +600,45 @@ def make_view_handler(cfg: dict, token: str):
                     return self._send(200, pages.task(
                         t, result_text(cfg, t), usage=db.usage(conn, [t["id"]]).get(t["id"]),
                         detail=task_detail(cfg, conn, t["id"]), readonly=True,
-                        elsewhere=cfg["web"].get("public_url", "")))
+                        elsewhere=cfg["web"].get("public_url", "")), HTML)
                 d = dash.gather(cfg, conn)
             finally:
                 conn.close()
-            self._send(200, dash.render(d, links=False, tasks=tasks, sign_out=not direct))
+            self._send(200, dash.render(d, links=False, tasks=tasks, sign_out=not direct), HTML)
 
         def do_POST(self):
             path = urlparse(self.path).path
+            if controls and self._direct() and re.fullmatch(r"/tasks(?:/\d+)?", path):
+                # A browser on the LAN can visit an unrelated website. Reject foreign
+                # and missing origins before reading a form or staging an upload.
+                expected = "http://" + self.headers["Host"].lower()
+                if self.headers.get_all("Origin", []) != [expected]:
+                    self.close_connection = True
+                    return self._send(403, {"error": "expected a same-origin LAN request"})
+                return super().do_POST(lan=True)
+            if path not in ("/login", "/logout"):
+                self.close_connection = True
+                return self._send(404, "not found", "text/plain")
             origin = self.headers.get("Origin")
             same = origin is None or urlparse(origin).netloc == self.headers.get("Host")
-            n = min(int(self.headers.get("Content-Length") or 0), 4096)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= n <= 4096:
+                    raise ValueError
+            except ValueError:
+                self.close_connection = True
+                return self._send(400, "invalid form length", "text/plain")
             d = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode(errors="replace")).items()}
             if path == "/logout" and same:
-                return self._send(303, "", "text/plain", [("Location", "/"), self._cookie("", 0)])
+                return self._send(303, "", "text/plain", [("Location", "/"), self._view_cookie("", 0)])
             if path != "/login":
                 return self._send(404, "not found", "text/plain")
             supplied = d.get("token", "")
             if same and hmac.compare_digest(supplied.encode(), token.encode()):
                 return self._send(303, "", "text/plain",
-                                  [("Location", "/"), self._cookie(session, 365 * 86400)])
+                                  [("Location", "/"), self._view_cookie(session, 365 * 86400)])
             time.sleep(1)
-            self._send(401, dash.login("That token didn't match."))
+            self._send(401, dash.login("That token didn't match."), HTML)
 
         def log_message(self, fmt, *args):
             print(f"view {self.address_string()} {(fmt % args).split('?')[0]}", flush=True)
@@ -633,7 +656,7 @@ def serve(cfg: dict) -> None:
         else:
             lan = ThreadingHTTPServer((cfg["web"]["view_host"], port), make_view_handler(cfg, view))
             threading.Thread(target=lan.serve_forever, daemon=True).start()
-            print(f"night-elves dashboard (read-only) on http://{cfg['web']['view_host']}:{port}",
+            print(f"night-elves LAN dashboard on http://{cfg['web']['view_host']}:{port}",
                   flush=True)
     addr = (cfg["web"]["host"], cfg["web"]["port"])
     print(f"night-elves intake on http://{addr[0]}:{addr[1]}")

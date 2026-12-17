@@ -1263,28 +1263,99 @@ class DashboardTests(Base):
             self.assertFalse(direct(local=other))
         for host in ("external.example:8378", "studio.local:8377", "192.168.40.3:8378"):
             self.assertFalse(direct(host=host))
-        for header in ("Host", "X-Forwarded-For", "X-Real-IP", "Forwarded"):
+        for header in ("Host", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+                       "X-Real-IP", "Forwarded"):
             self.assertFalse(direct(extra=header))
 
-    def test_served_to_the_signed_in_and_read_only_to_the_lan(self):
+    def start_web(self, handler):
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *a, **k):
                 return None
         opener = urllib.request.build_opener(NoRedirect)
-        def start(handler):
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            base = f"http://127.0.0.1:{srv.server_port}"
-            def call(path, data=None, headers=None):
-                req = urllib.request.Request(base + path, data=data, headers=headers or {})
-                try:
-                    with opener.open(req) as r:
-                        return r.status, r.read().decode(errors="replace"), r.headers
-                except urllib.error.HTTPError as e:
-                    return e.code, e.read().decode(), e.headers
-            return call
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_port}"
+        def call(path, data=None, headers=None):
+            req = urllib.request.Request(base + path, data=data, headers=headers or {})
+            try:
+                with opener.open(req) as r:
+                    return r.status, r.read().decode(errors="replace"), r.headers
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode(), e.headers
+        call.origin = base
+        return call
+
+    def test_lan_controls_allow_task_forms_uploads_and_job_actions(self):
+        import ipaddress
+        self.cfg["web"].update(view_lan_control=True, view_tasks=False)
+        with mock.patch.object(web, "_view_subnet", return_value=ipaddress.ip_network("127.0.0.0/8")):
+            lan = self.start_web(web.make_view_handler(self.cfg, "view-token-1234"))
+        code, page, headers = lan("/")
+        self.assertEqual(code, 200)
+        self.assertIn("id=new-task", page)
+        self.assertNotIn("Sign out", page)
+        self.assertNotIn("Set-Cookie", headers)
+        with mock.patch.object(dash, "services", return_value=[]):
+            page = lan("/dashboard")[1]
+            self.assertIn("href=/#new-task", page)
+            self.assertIn("href=/>Queue", page)
+            self.assertIn("Full control", page)
+            self.assertEqual(lan("/dashboard.json")[0], 200)
+        form = {"Origin": lan.origin, "Content-Type": "application/x-www-form-urlencoded"}
+        body, ct = multipart({"prompt": "read the attached file"}, [("test.txt", b"test file")])
+        code, _, h = lan("/tasks", body, {**form, "Content-Type": ct})
+        self.assertEqual(code, 303)
+        self.assertNotIn("Set-Cookie", h)
+        rows = json.loads(lan("/tasks")[1])
+        tid = next(t["id"] for t in rows if t["prompt"] == "read the attached file")
+        self.assertEqual(lan(f"/t/{tid}/f/1")[1], "test file")
+        self.assertIn("Run now", lan(f"/t/{tid}")[1])
+        self.assertIn("Cancel task", lan(f"/t/{tid}")[1])
+        path = f"/tasks/{tid}"
+        self.assertEqual(lan(path, b"action=save&priority=2&prompt=updated", form)[0], 303)
+        self.assertEqual(json.loads(lan(path)[1])["priority"], 2)
+        self.assertEqual(lan(path, b"action=now", form)[0], 303)
+        self.assertIsNotNone(db.get(self.conn, tid)["run_after"])
+        for action, status in (("cancel", "cancelled"), ("retry", "queued")):
+            self.assertEqual(lan(path, f"action={action}".encode(), form)[0], 303)
+            self.assertEqual(db.get(self.conn, tid)["status"], status)
+        as_json = {**form, "Content-Type": "application/json"}
+        self.assertEqual(lan("/tasks", b'{"prompt":"second task"}', as_json)[0], 201)
+        self.assertEqual(lan(f"/tasks/{self.busy}", b'{"action":"save","priority":4}', as_json)[0], 409)
+        self.assertEqual(lan("/sms", b"Body=example", form)[0], 404)
+
+    def test_lan_controls_recheck_network_and_origin_without_trusting_tokens(self):
+        import ipaddress
+        self.cfg["web"]["view_lan_control"] = True
+        outside = self.start_web(web.make_view_handler(self.cfg, "view-token-1234"))
+        self.assertIn("View token", outside("/")[1])  # no subnet set
+        with mock.patch.object(web, "_view_subnet", return_value=ipaddress.ip_network("127.0.0.0/8")):
+            lan = self.start_web(web.make_view_handler(self.cfg, "view-token-1234"))
+            self.cfg["web"]["view_lan_control"] = "false"
+            off = self.start_web(web.make_view_handler(self.cfg, "view-token-1234"))
+        self.assertEqual(off("/tasks", b"prompt=x", {"Origin": off.origin})[0], 404)
+        body, ct = multipart({"prompt": "blocked"}, [("file.txt", b"test")])
+        with mock.patch.object(attachments, "Staged") as stage:
+            for origin in (None, "null", "http://other.test", lan.origin + ".evil", "https" + lan.origin[4:]):
+                h = {"Origin": origin} if origin else {}
+                self.assertEqual(lan("/tasks", body, {**h, "Content-Type": ct})[0], 403)
+                self.assertEqual(lan(f"/tasks/{self.done}", b"action=retry", h)[0], 403)
+            stage.assert_not_called()
+        cookie = lan("/login", b"token=view-token-1234")[2]["Set-Cookie"].split(";")[0]
+        for client, override in ((outside, {}), (lan, {"X-Forwarded-Host": "example.com"}),
+                                 (lan, {"Host": "example.com"})):
+            h = {"Cookie": cookie, "Origin": client.origin, "Authorization": "Bearer view-token-1234",
+                 **override}
+            self.assertNotIn("<form", client(f"/t/{self.done}", headers=h)[1])
+            self.assertEqual(client("/tasks", headers=h)[0], 404)
+            self.assertEqual(client("/tasks", b"prompt=x", h)[0], 404)
+            self.assertEqual(client(f"/tasks/{self.done}", b"action=retry", h)[0], 404)
+        self.assertEqual(db.get(self.conn, self.done)["status"], "done")
+
+    def test_served_to_the_signed_in_and_read_only_to_the_lan(self):
+        start = self.start_web
         form = {"Content-Type": "application/x-www-form-urlencoded"}
         with mock.patch.object(dash, "services", return_value=[("search", "SearXNG", False)]):
             main = start(web.make_handler(self.cfg, "s3cret-token-123456"))

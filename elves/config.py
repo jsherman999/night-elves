@@ -41,10 +41,11 @@ DEFAULTS = {
     "web": {"host": "127.0.0.1", "port": 8377, "token_env": "ELVES_TOKEN", "sms_allow": [],
             "max_upload_mb": 2048,  # one task's files, sent through the web intake
             "public_url": "",  # e.g. the Tailscale address; digests link each result there
-            # The dashboard alone, read-only, for the local network: off while view_port is 0.
+            # Optional LAN listener. Off while view_port is 0.
             "view_host": "0.0.0.0", "view_port": 0, "view_token_env": "ELVES_VIEW_TOKEN",
-            "view_lan_subnet": "",  # optional private IPv4 subnet for direct read-only access
-            "view_tasks": True},  # whether that listener also shows a task's page, read-only
+            "view_lan_subnet": "",  # optional private IPv4 subnet for direct token-free access
+            "view_lan_control": False,  # grant full queue access only on that subnet
+            "view_tasks": True},  # include individual task pages in read-only mode
     "notify": {"argv": []},
 }
 

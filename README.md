@@ -195,9 +195,9 @@ curl -H "Authorization: Bearer $ELVES_TOKEN" -H 'Content-Type: application/json'
      -d '{"prompt":"...","priority":3,"tier":"auto"}' http://127.0.0.1:8377/tasks
 ```
 
-The server binds to loopback; reach it from elsewhere through Tailscale or a
-tunnel instead of opening the port. `launchd/com.nightelves.web.plist` keeps
-it running.
+The main site binds to loopback. Reach it through Tailscale or a tunnel.
+For access from home, see [LAN dashboard and queue](#lan-dashboard-and-queue).
+`launchd/com.nightelves.web.plist` keeps both listeners running.
 
 **In a browser** (bookmark it, or Share > Add to Home Screen on an iPhone),
 `/` asks once for the token, then shows a form to queue a task and the queue
@@ -214,13 +214,13 @@ the token (HttpOnly, SameSite=Strict, Secure over HTTPS), so changing
 
 | Request | Does |
 |---|---|
-| `POST /tasks` `{"prompt", "priority", "tier", "at", "criteria", "from"}` | queue a task (`criteria`: done when; `from`: `"9, 12"` or `[9, 12]`) |
+| `POST /tasks` `{"prompt", "priority", "tier", "at", "criteria", "from", "push_target"}` | queue a task (`criteria`: done when; `from`: `"9, 12"` or `[9, 12]`) |
 | `POST /tasks` as `multipart/form-data`, same fields plus `files` | queue a task with files |
 | `GET /tasks` | the latest 100 tasks |
 | `GET /tasks?q=3b2+emulator` | tasks whose prompt or result has every word, each with a `snippet` |
 | `GET /tasks/<id>` | one task, with its result text and its files |
 | `GET /tasks/<id>/f/<n>` | its nth file (1-based) |
-| `POST /tasks/<id>` `{"action": "save", "prompt", "tier", "priority", "at", "criteria"}` | edit it (`"at": ""` clears the time) |
+| `POST /tasks/<id>` `{"action": "save", "prompt", "tier", "priority", "at", "criteria", "push_target"}` | edit it (`"at": ""` clears the time) |
 | `POST /tasks/<id>` `{"action": "now" \| "cancel" \| "retry"}` | run it within a minute, cancel it, requeue it |
 | `POST /tasks/<id>` `{"action": "archive" \| "unarchive"}` | take a finished task off the recent list, or put it back |
 
@@ -267,37 +267,60 @@ Local models cost nothing.
 It reloads each minute while it is in front and scrolled to the top.
 `/dashboard.json` gives the figures to a script with the bearer token.
 
-Over Tailscale it is part of the site, behind the same sign-in. For the local
-network there is a second listener that serves the dashboard and nothing else:
+### LAN dashboard and queue
 
-```toml
-[web]
-view_port = 8378        # http://<the Mac's name or address>:8378
-```
+The main site on port 8377 keeps its normal sign-in, including over Tailscale.
+The optional second listener supports three access levels. Its view token
+always grants read-only access.
+
+| Settings in `[web]` | Direct access on your home subnet | Other connections to the second listener |
+|---|---|---|
+| `view_port = 8378` | View token required | View token required |
+| Also set `view_lan_subnet` | Read-only without a token | View token required |
+| Also set `view_lan_control = true` | Full queue control without a token | View token required |
+
+**Every device on a trusted subnet with full control can see files and logs,
+run agents, use paid models and authorize pushes to allowed destinations.**
+Traffic on this port uses plain HTTP. Only enable controls on a network you
+trust. Keep guest devices off that subnet and avoid forwarding this port.
+
+To set up the listener, generate a separate view token once if you need one.
+Keep the existing token if already configured. It must be at least 12
+characters and different from `ELVES_TOKEN`.
 
 ```sh
-echo "export ELVES_VIEW_TOKEN=$(openssl rand -base64 12)" >> ~/.night-elves/env
+(umask 077 && echo "export ELVES_VIEW_TOKEN=$(openssl rand -hex 24)" >> ~/.night-elves/env)
 ```
 
-That listener speaks plain http, so it has a token of its own
-(`ELVES_VIEW_TOKEN`, at least 12 characters, not the main one): what crosses the
-LAN unencrypted can only read the dashboard, while the token that can queue
-work, and so run agents, stays on loopback and Tailscale. By default every
-viewer signs in. The dashboard includes prompt excerpts and logs.
-A task's number opens its page there too, to read only: the prompt, the model
-calls, the log lines and the result, with no files and nothing to press.
-`view_tasks = false` leaves that out, and the address then shows the dashboard
-alone. Queueing, changing and resubmitting tasks, and asking for a guide, are
-at the Tailscale address only.
+For full control, put these entries in the existing `[web]` section of
+`~/.night-elves/config.toml`. Use your own private IPv4 subnet.
 
-For a trusted home network, set `view_lan_subnet = "192.168.40.0/24"`
-in the existing `[web]` section using your own private IPv4 subnet. Restart
-`com.nightelves.web`. Every device on that subnet can then read the dashboard
-and enabled task pages without a token. Use the Mac's local hostname or its
-LAN address with the view port. Both ends of the connection must be inside
-the subnet. The main queue still requires its own login. Keep the separate
-view token configured for all other connections. Remove `view_lan_subnet`
-and restart the web service to require sign-in everywhere.
+```toml
+view_port = 8378
+view_lan_subnet = "192.168.40.0/24"
+view_lan_control = true
+```
+
+Restart the web service with
+`launchctl kickstart -k "gui/$(id -u)/com.nightelves.web"`.
+Open `http://<mac-name>.local:8378/dashboard` or use the Mac's LAN IP.
+Choose **New task** to submit a job with optional files, or **Queue** to
+see waiting and recent jobs. The root URL opens the queue directly. Open a
+task number to edit, run now, cancel, retry, resubmit or archive it as its
+state allows. A running task stays locked.
+
+Both ends of the connection must be on the configured subnet. The server
+checks the host and port on each request and rejects forwarded requests for
+token-free access. Task POSTs require a matching HTTP `Origin` header. Browsers
+send it automatically. For a script, set it to the exact base URL, including
+the port and excluding the trailing slash. Keep the main token off this
+listener. The SMS webhook stays on the main site.
+
+To turn off controls, set `view_lan_control = false` and restart. Read-only
+viewers can see prompt excerpts, logs and results. Set `view_tasks = false`
+to hide individual task pages from those viewers. Remove `view_lan_subnet`
+to require a view token everywhere, or set `view_port = 0` to turn off the
+listener. Restart after each change.
 
 ### A task's page, resubmitting, and Guide / fix
 
@@ -495,8 +518,9 @@ file itself holds no secret, and iCloud syncs it to the phone. To build it by ha
 With a bearer token the reply is JSON (`{"id", "files", "message"}`); the
 browser form gets the queue page. Uploads are streamed to disk, so size is
 limited only by `[web] max_upload_mb` (2048 by default) and free space. A
-multipart upload must carry the bearer header or the sign-in cookie, checked
-before anything is read.
+multipart upload requires a bearer token or sign-in cookie on the main site.
+The [LAN listener](#lan-dashboard-and-queue) checks the direct connection and
+request origin. Both check access before reading the upload.
 
 Each file gets a kind when it arrives, and the kind decides who can work on it:
 
@@ -607,6 +631,18 @@ owner = "your-login"
 # Optional command shown to agents for listing public repositories.
 # Use a read-only helper installed on your worker that follows pagination.
 # inventory_command = "python3 ~/.agents/skills/github-repos/scripts/list_public.py"
+```
+
+The optional [GitHub repositories skill](skills/github-repos/SKILL.md)
+includes a public inventory helper that checks ownership and follows every
+page without credentials. To install a fresh copy from this checkout, use
+the same login as `github.owner` and uncomment `inventory_command` above.
+
+```sh
+mkdir -p ~/.agents/skills
+cp -R skills/github-repos ~/.agents/skills/
+printf '%s\n' 'your-login' > ~/.agents/skills/github-repos/owner.txt
+python3 ~/.agents/skills/github-repos/scripts/list_public.py
 ```
 
 Night Elves keeps the helper out of the instructions when a task has attachments,
@@ -849,6 +885,20 @@ The two five-task trials have separate counters. Qwen4's ordinary roles
 continue after its research trial. OpenCode uses the provider prefix from
 the command, including for `scripts/agent-bench.py`. A fixed `--title` with
 `{task_id}` avoids an extra generation at session startup.
+
+**Why keep Qwen3.8?** In the Studio's December 16 OpenCode trial, a job
+needed a completion status, a successful workspace check and all hidden
+tests within 270 seconds. Inkling finished 2 of 3 jobs. Qwen4 finished 1 of 3
+with low reasoning and 0 of 3 with reasoning off, even though the latter
+passed 31 of 32 hidden checks. Qwen3.8 timed out on its single case. This
+small trial leaves the longer coding jobs undecided. The existing OpenCode
+backend remains available for retries while Inkling gets first attempts.
+
+Qwen4 with low reasoning routed 12 of 12 tasks correctly and returned the
+right review verdict 18 of 18 times. Both Qwen models answered all four PDF
+questions correctly. Qwen4 took 26 seconds in total versus 70 for Qwen3.8.
+That supports using Qwen4 first for those roles and retaining Qwen3.8 for
+visual retries. The vision setting and the OpenCode model are independent.
 
 #### More than one backend in a role
 

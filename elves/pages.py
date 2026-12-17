@@ -191,7 +191,8 @@ def usage_line(t, u, short=False) -> str:
         return (f"<p class=use>{' · '.join(bits)}</p><p class=use>By model: {by}</p>")
     return f"<p class=use>{' · '.join(bits)}</p>"
 
-def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, archived=None) -> str:
+def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, archived=None,
+         *, lan: bool = False) -> str:
     """found: [(task, snippet)] for the search q. archived: the archived tasks, when asked for."""
     waiting = sorted((t for t in rows if t["status"] == "queued"),
                      key=lambda t: (t["run_after"] is None, t["run_after"] or "", t["priority"], t["id"]))
@@ -213,8 +214,10 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
     if archived is not None:
         extra += section("Archived", archived, "Nothing archived.", "unarchive")
         extra += "<p class=hint><a href=/>Hide archived</a></p>"
+    access = ("<p class=hint>Full control from the home LAN</p>" if lan else
+              "<form method=post action=/logout><button class=quiet>Sign out</button></form>")
     return page("Night Elves", f"""<h1>night-elves</h1><div class=home>
-<form method=post action=/tasks class=card enctype=multipart/form-data>
+<form method=post action=/tasks class=card enctype=multipart/form-data id=new-task>
 <textarea name=prompt rows=4 placeholder="What should the elves do?" required></textarea>
 <div class=two>{tier_select()}<input name=priority type=number min=1 max=9 value=5 aria-label=priority></div>
 {tier_help()}
@@ -239,7 +242,7 @@ local vision model. Bigger or other kinds of files need agent.</p>
 {"" if archived is not None else "<p class=hint><a href=/?archived=1>Show archived tasks</a></p>"}
 <p class=hint><a href=/dashboard>Dashboard: model runs, cost, status and logs</a> ·
 <a href=/workflow>Explain workflow?</a></p>
-<form method=post action=/logout><button class=quiet>Sign out</button></form></div></div>""", msg)
+{access}</div></div>""", msg)
 
 _USE_JS = ("var f=document.getElementById('from'),v=f.value.split(/[^0-9]+/).filter(Boolean);"
            "if(v.indexOf('%d')<0)v.push('%d');f.value=v.join(', ');"

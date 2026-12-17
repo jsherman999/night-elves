@@ -1,8 +1,7 @@
 """The dashboard: what is running, what each model did and cost, the queue, and the logs.
 
-One read-only page built from the queue, the spend ledger and the log files beside them. The
-web intake serves it at /dashboard to a signed-in browser; `[web] view_port` also serves it,
-and nothing else, to the local network behind its own token (see web.serve)."""
+The main site and trusted LAN controls link to the queue. Read-only access uses
+the same dashboard without those controls (see web.make_view_handler)."""
 from __future__ import annotations
 import fcntl, json, re, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -467,7 +466,9 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
         return f"<div class='tile{click}><div class=k>{e(k)}</div>{v}</div>"
     body = ["<div class=bar><h1 style='margin:0;flex:1'>night-elves dashboard</h1>",
             f"<span>as of {now:%a %b} {now.day}, {now:%H:%M:%S}</span>",
-            "<a href=/workflow>Explain workflow?</a>", "<a href=/>Queue</a>" if links else "", "</div>",
+            "<span>LAN · Full control</span>" if links and not sign_out else "",
+            "<a href=/workflow>Explain workflow?</a>",
+            "<a href=/>Queue</a><a href=/#new-task>New task</a>" if links else "", "</div>",
             "<div class=tiles style='margin-top:12px'>" + "".join(tile(*t) for t in tiles) + "</div>"]
     dialogs = [
         _dialog("dlg-api", f"API credit used this cycle: {_money(st.spent)}", _items(
@@ -607,8 +608,7 @@ def login(error: str | None = None) -> str:
 <label for=token>View token (ELVES_VIEW_TOKEN on the Studio)</label>
 <input id=token name=token type=password autocomplete=current-password required autofocus>
 <button>Sign in</button></form>
-<p class=mute>This address shows the dashboard only, read-only. Queueing and changing tasks is at
-the Tailscale address.</p>""")
+<p class=mute>The view token gives read-only access. Use the main site to manage tasks.</p>""")
 
 def to_json(d: dict) -> str:
     """The figures behind the page, for scripts."""
