@@ -212,6 +212,18 @@ def search(conn, query: str, results: str | Path | None = None, limit: int = 50)
             break
     return out
 
+def classify(conn, task, needs: str) -> bool:
+    """An editor can cancel, reschedule or rewrite an auto task while the model runs."""
+    tier = "agent" if needs == "agent" else "auto"
+    cur = conn.execute(
+        "UPDATE tasks SET needs=?, tier=?, updated_at=? WHERE id=? AND status='queued' "
+        "AND tier='auto' AND needs IS NULL AND prompt=? AND criteria IS ? "
+        "AND priority=? AND run_after IS ?",
+        (needs, tier, iso(), task["id"], task["prompt"], task["criteria"],
+         task["priority"], task["run_after"]))
+    conn.commit()
+    return cur.rowcount == 1
+
 def claim(conn, task_id: int, status: str, expected=None) -> bool:
     """Start work on a task, unless it was cancelled or edited away since it was picked."""
     guard, values = "", []

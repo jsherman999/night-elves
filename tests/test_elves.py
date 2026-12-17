@@ -39,8 +39,10 @@ def at(day, hour=2):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.cfg = make_cfg(self.tmp)
         self.conn = db.connect(":memory:")
+        self.addCleanup(self.conn.close)
     def night(self, day, hour=2, **fakes):
         self.fakes = {"local": Fake(lambda p, s: "PASS" if s and "reviewing" in s else "local answer"), "claude_api": Fake("PASS\nfine", usd=0.5),
                       "claude_cli": Fake("cli answer"), **fakes}

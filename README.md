@@ -510,10 +510,8 @@ compiled with `swiftc` the first time a PDF arrives (macOS with the Xcode
 command line tools) and also counts the pages at intake. Without a vision
 backend, `local` refuses images and PDFs and `auto` sends them to Claude.
 
-So without a local vision model, `auto` sends a task with images or PDFs to
-the frontier model; with one, it sends it there first. A task
-with data files has to be queued as `agent` (the agent tier stays opt-in, so
-it isn't chosen for you). The agent gets copies in `work/<id>/input/`, made
+Queue a task with data files explicitly as `agent`. The agent gets copies
+in `work/<id>/input/`, made
 with APFS clones so a big file isn't stored twice and the original stays
 untouched. The frontier model gets images and PDFs inline through the API, or,
 on the `claude -p` fallback, as files in the attachments folder it runs in.
@@ -588,16 +586,34 @@ the API key instead of your subscription when the key is set, and the ledger
 would record that spend as $0. Set `env_unset` on the backend to change the
 list.
 
+### GitHub account for repository tasks
+
+Set `github.owner` to the GitHub login that “my repos” refers to. An explicitly
+named owner or URL takes precedence. The account hint follows GitHub tasks
+through retries, reviews and handoffs. It grants no push permission.
+
+```toml
+[github]
+owner = "your-login"
+# Optional command shown to agents for listing public repositories.
+# Use a read-only helper installed on your worker that follows pagination.
+# inventory_command = "python3 ~/.agents/skills/github-repos/scripts/list_public.py"
+```
+
+Night Elves keeps the helper out of the instructions when a task has attachments,
+so an audit of a supplied snapshot can stay offline. Command backends drop
+GitHub token variables and the SSH agent socket by default.
+
 ## Agent tier
 
 Most tasks are text in, text out. A task queued with `--tier agent` instead
 runs an agent with tools, so it can run commands, write files and fetch from
-the network. It is opt-in per task. Two agents can take it:
+the network. The classifier can also select this tier for an auto task.
+Two common options are
 
-- **The local agent** (`local_agent` in `config.example.toml`, used when
-  `roles.local_agent` names it): opencode driving a local model (Qwen3.8-27B on
-  the Studio), inside Anthropic's sandbox runtime. It runs any time, so an agent
-  task set to run now during the day starts within a minute. It goes first.
+- **The local agent** uses OpenCode inside the sandbox runtime. On the Studio,
+  Inkling 2 Mini takes eligible first turns during the trial and Qwen3.8-27B
+  handles ordinary local turns and retries. Both can run during the day.
 - **Claude Code** (`claude_agent`): takes a task after the local agent has
   failed it or run out of time on it twice (`escalate_after`), and takes priority 1-3 tasks
   (`hard_priority`) from the start. Without a local agent it takes them all.
@@ -637,6 +653,12 @@ connections to unlisted hosts were all refused by the sandbox. A deny rule
 alone is not a boundary (`sh -c "sudo …"` gets past it); the sandbox is what
 stopped it. Add hosts a task needs to `allowedDomains`.
 
+If Claude Code reports an expired login before consuming any tokens, the
+dispatcher skips that backend for the rest of the run. The task keeps its
+remaining attempts. The morning digest includes errors for queued tasks.
+Sign in with `claude auth login` as the worker user on that Mac. A sandbox
+notice on stderr can accompany this error. Keep SSH credential access disabled.
+
 ### Pushing to GitHub
 
 Authorize one destination using the agent tier and the optional **Authorize a GitHub push**
@@ -653,6 +675,12 @@ requires a successful check and any configured review, consumes the permission, 
 attempts a fast-forward push from the host. A failed push is reported as a failed task.
 Changing the prompt, criteria or tier clears permission unless the edit includes a new
 target. A manual requeue always clears permission. The sandbox never receives credentials.
+
+Without authorization the agent works locally. If the task requires a push,
+the agent can report `BLOCKED: PUSH_TARGET` before `STATUS: INCOMPLETE`.
+This or an unauthorized `PUSH:` line stops the task and preserves its files.
+For multiple repositories, start with a read-only audit. Authorize any later
+writes separately for each repository and branch.
 
 Git is not run on the host inside the agent's clone, whose config and hooks the
 agent controls: the branch is bundled inside the check sandbox, fetched into a
@@ -778,6 +806,40 @@ and writes from notes using the usual local search and browser settings.
 Its `check_with` selects a claim checker. The ordinary model can retry a failed
 trial using the same search session. Automatic web tasks still prefer Claude
 when available. A separate `vision_fallback` role can take image and PDF retries.
+
+#### Studio model settings
+
+The example includes optional backends for the Studio. Enable `qwen4`,
+`qwen4_research` and `inkling_trial` only after their services are running.
+Use the OpenCode providers in [opencode.example.json](opencode.example.json).
+Keep the sandbox, search and reader settings from your installation.
+
+| Backend | Service on loopback | Model ID | Job |
+|---|---|---|---|
+| `local` | LM Studio 1234 | `openai/gpt-oss-120b` | General answers and research claim checks |
+| `local_agent`, `local_vision` | LM Studio 1234 | `qwen3.8-27b` | Local coding baseline and visual retries |
+| `inkling_trial` | Inkling Metal 8766 | `inkling-2-mini-metal` | First coding turns through OpenCode |
+| `qwen4`, `qwen4_research` | llama.cpp 18946 | `qwen4-35b-a3b` | Classification, images, fallback review and research |
+
+Use `http://127.0.0.1:1234/v1` for both LM Studio backends, set their model
+IDs as above, and set `backends.local.search_url` to the SearXNG service.
+In the existing `[roles]` section, keep the manager and hosted backend choices
+and set these entries.
+
+```toml
+classifier = "qwen4"
+local_vision = "qwen4"
+vision_fallback = "local_vision"
+local_review = "qwen4"
+local_research_trial = "qwen4_research"
+local_agent = "local_agent"
+local_agent_trial = "inkling_trial"
+```
+
+The two five-task trials have separate counters. Qwen4's ordinary roles
+continue after its research trial. OpenCode uses the provider prefix from
+the command, including for `scripts/agent-bench.py`. A fixed `--title` with
+`{task_id}` avoids an extra generation at session startup.
 
 #### More than one backend in a role
 

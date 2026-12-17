@@ -1,6 +1,6 @@
 """Load config.toml and fill in defaults."""
 from __future__ import annotations
-import copy, os, tomllib
+import copy, os, re, tomllib
 from pathlib import Path
 
 DEFAULTS = {
@@ -35,6 +35,7 @@ DEFAULTS = {
               "stand_in": "",       # reviews or manages when the backend named for it can't
               "classifier": "",  # sizes up auto tasks (agent, web or answer); "" = local, "off"
               "guide": ""},  # writes a task's Guide / fix; "" = frontier_sub, else frontier_api
+    "github": {"owner": "", "inventory_command": ""},  # read context only, never grants writes
     "push": {"owners": []},  # GitHub owners an agent's PUSH may go to; [] = no pushes
     "backends": {},
     "web": {"host": "127.0.0.1", "port": 8377, "token_env": "ELVES_TOKEN", "sms_allow": [],
@@ -80,6 +81,11 @@ def load(path: str | None = None) -> dict:
             count = c.get("trial_tasks", 0)
             if c.get("type") != expected or type(count) is not int or count < 1:
                 raise ValueError(f"{role} requires a {expected} backend with positive trial_tasks")
+    owner = cfg["github"]["owner"]
+    if not isinstance(owner, str) or (owner and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", owner)):
+        raise ValueError("github.owner must be a GitHub login, without @ or a repository name")
+    if not isinstance(cfg["github"]["inventory_command"], str):
+        raise ValueError("github.inventory_command must be a string")
     day = cfg["budget"]["cycle_day"]
     if not 1 <= day <= 28:
         raise ValueError("budget.cycle_day must be between 1 and 28")

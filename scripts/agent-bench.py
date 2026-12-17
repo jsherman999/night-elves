@@ -7,6 +7,7 @@ fresh workspace. A run is scored by tests the agent never sees, run in the check
 after the agent has exited. Models must already be loaded in the model server.
 
   agent-bench.py qwen3.8-27b:131072 ornith-1.5-35b-a3b-mlx:131072   # model[:context]
+  agent-bench.py inkling-2-mini-metal:131072 --backend inkling_trial --manager none
   agent-bench.py --reference        # score the built-in solutions: checks the tests themselves
   agent-bench.py openai/gpt-oss-120b --manager codex --plan     # what a manager adds
 
@@ -603,7 +604,8 @@ def pipeline(cfg, name, c, manager, roles, task, root: Path, attempts: int) -> d
     if roles:
         cfg["backends"][manager] = {**cfg_backend(manager), "max_runs_per_night": 999,
                                     "window": None}
-    cfg["roles"].update({"local_agent": name, "agent": "", "classifier": "off", "agent_plan": "",
+    cfg["roles"].update({"local_agent": name, "local_agent_trial": "", "agent": "",
+                         "classifier": "off", "agent_plan": "",
                          "agent_review": "", "agent_handoff": "", **{r: manager for r in roles}})
     cfg["limits"]["max_attempts"] = attempts
     cfg["push"] = {"owners": []}
@@ -622,6 +624,7 @@ def pipeline(cfg, name, c, manager, roles, task, root: Path, attempts: int) -> d
             "GROUP BY backend, role"):
         calls[f"{'manager' if backend == manager and roles else 'agent'}.{role}"] = [n, tin, tout]
     log.close()
+    conn.close()
     lost = (root / "night.log").read_text().count("going on without it")
     return {"secs": t["secs"] or 0.0, "ended": t["status"], "attempts": t["attempts"],
             "timeouts": t["timeouts"], "calls": calls, "manager_lost": lost,
@@ -635,6 +638,28 @@ def cfg_backend(name):
     if not c or not c.get("enabled", True):
         sys.exit(f"--manager {name}: no such backend in config.toml, or it is not enabled")
     return c
+
+
+def model_index(argv):
+    flag = "-m" if "-m" in argv else "--model"
+    return argv.index(flag) + 1
+
+
+def prepare_opencode(base, models, out):
+    """Use the selected worker's actual provider, including dedicated non-LM Studio servers."""
+    argv = base["argv"]
+    provider, sep, _ = argv[model_index(argv)].partition("/")
+    oc = json.loads(Path(base["env"]["OPENCODE_CONFIG"]).expanduser().read_text())
+    if not sep or provider not in oc["providers"]:
+        raise ValueError(f"OpenCode provider missing from OPENCODE_CONFIG: {provider}")
+    catalog = oc["providers"][provider].setdefault("models", {})
+    for name, ctx in models:
+        entry = catalog.setdefault(name, {"name": name})
+        limits = entry.setdefault("limit", {})
+        limits["context"] = ctx
+        limits.setdefault("output", 16384)
+    (out / "opencode.json").write_text(json.dumps(oc, indent=2))
+    return provider
 
 
 def main():
@@ -666,18 +691,12 @@ def main():
     # A backend that drives opencode runs models from the local server: opencode needs every
     # model listed, with the context it was loaded with. Any other agent CLI (--backend) is
     # given the model's name as it is, after its own -m.
-    local = "OPENCODE_CONFIG" in base.get("env", {})
-    if local:
-        oc = json.loads(Path(base["env"]["OPENCODE_CONFIG"]).expanduser().read_text())
-        prov = oc["providers"]["lmstudio"]
-        prov["models"] = {m: {"name": m, "limit": {"context": ctx, "output": 16384}}
-                          for m, ctx in models}
-        (out / "opencode.json").write_text(json.dumps(oc, indent=2))
+    local = "OPENCODE_CONFIG" in base.get("env", {}) and not a.reference
+    provider = prepare_opencode(base, models, out) if local else ""
 
     def for_model(model: str) -> dict:
         argv = list(base["argv"])
-        flag = "-m" if "-m" in argv else "--model"  # agy has only the long one
-        argv[argv.index(flag) + 1] = f"lmstudio/{model}" if local else model
+        argv[model_index(argv)] = f"{provider}/{model}" if local else model
         env = {**base.get("env", {}), **({"OPENCODE_CONFIG": str(out / "opencode.json")} if local else {})}
         return {**base, "argv": argv, "timeout": a.timeout, "env": env}
     contract = CONTRACT.format(minutes=max(cfg["limits"]["check_timeout"] // 60, 1))
@@ -731,6 +750,7 @@ def main():
                     c = for_model(model)
                     sid = uuid.uuid4().hex
                     args = [x.replace("{session_hex}", sid).replace("{session}", sid)
+                            .replace("{task_id}", f"{tname}-{rep}")
                             for x in base.get("session_args", [])]
                     t0 = time.monotonic()
                     try:

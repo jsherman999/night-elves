@@ -181,11 +181,17 @@ def run(prompt: str, brief: str, ask, check, s: webtools.Session, o: Opts, must=
     given = webtools.urls_in(brief)
     known = {webtools.norm(u) for u in given}
     hits: list[dict] = []
+    seen = set(known)
     for q in queries or ([" ".join(brief.split())[:150]] if not given else []):
         for h in s.search(q):
-            if webtools.norm(h["url"]) not in {webtools.norm(x["url"]) for x in hits} | known:
+            url = webtools.norm(h["url"])
+            if url not in seen:
+                seen.add(url)
                 hits.append(h)
-    hits = hits[:30]
+                if len(hits) == 30:
+                    break
+        if len(hits) == 30:
+            break
     picked: list[str] = []
     deeper = o.max_pages // 3  # pages kept for links that pages point to, so that
     room = max(o.max_pages - len(given) - deeper, 1)  # following them can't crowd out the results

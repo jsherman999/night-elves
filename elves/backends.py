@@ -16,6 +16,9 @@ class SpentError(BackendError):
         super().__init__(msg)
         self.result = result
 
+class LoginRequired(SpentError):
+    """The CLI cannot start work until its owner signs in again."""
+
 class TimedOut(SpentError):
     """A command that was stopped at its time limit. It was working, not broken: result holds
     what it had printed by then."""
@@ -229,10 +232,12 @@ class Command:
         as_arg = any("{prompt}" in a for a in argv)
         argv = [a.replace("{prompt}", full) for a in argv] + list(args)
         env = environ(self.c, cwd)
+        if cwd:
+            env["PWD"] = os.path.realpath(cwd)  # OpenCode uses PWD to locate its project
         limit = self.c.get("timeout", 1800)
         stall = self.c.get("stall_timeout", 0) if cwd else 0
         snapshot = _workspace(cwd) if stall else None
-        seen = set()
+        seen, consumed = set(), 0
         started = last = time.monotonic()
         if deadline is not None:
             limit = min(limit, deadline - started)
@@ -261,7 +266,13 @@ class Command:
                     if not stall or now >= started + limit:
                         raise
                     current = _workspace(cwd)
-                    commands = set(_commands(partial.stdout))
+                    # communicate returns all stdout so far. Parse only complete new events.
+                    data = partial.stdout or b""
+                    end = data.rfind(b"\n", consumed) + 1
+                    commands = set()
+                    if end > consumed:
+                        commands = set(_commands(data[consumed:end]))
+                        consumed = end
                     if current != snapshot or commands - seen:
                         last = now
                         snapshot = current
@@ -288,12 +299,23 @@ class Command:
             os.killpg(p.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-        res = parse_output(self.c.get("output", "text"), out)
-        if p.returncode != 0:  # `claude -p` prints some errors ("Reached max turns") on stdout
-            detail = (err.strip() or res.error or res.text.strip() or out.strip())[-500:]
-            raise SpentError(f"{self.name}: exit {p.returncode}: {detail}", res)
-        if res.error:  # `agy -p` exits 0 when it couldn't sign in, or the model failed
-            raise SpentError(f"{self.name}: {res.error[-500:]}", res)
+        kind = self.c.get("output", "text")
+        res = parse_output(kind, out)
+        if p.returncode or res.error:
+            # Claude prints unrelated sandbox notices on stderr even when its JSON result
+            # on stdout explains the failure. Prefer the structured diagnostic.
+            detail = res.error or (res.text if kind == "claude-json" else "") or err.strip() or res.text
+            if not out.strip() and err.strip():
+                detail = err.strip()
+            if (kind == "claude-json" or os.path.basename(argv[0]) == "claude") and not (
+                    res.tokens_in or res.tokens_out) and any(
+                        s in (detail + "\n" + res.text + "\n" + err).lower() for s in
+                        ("failed to authenticate", "authentication_failed", "claude auth login",
+                         "login reached its time limit", "not logged in")):
+                raise LoginRequired(f"{self.name}: Claude login required. Run `claude auth login` "
+                                    "on the worker Mac.", res)
+            prefix = f"exit {p.returncode}: " if p.returncode else ""
+            raise SpentError(f"{self.name}: {prefix}{(detail or out.strip())[-500:]}", res)
         return res
 
 def parse_output(kind: str, out: str) -> Result:
@@ -323,15 +345,26 @@ def parse_output(kind: str, out: str) -> Result:
         return Result(text, u.get("input_tokens", 0) + u.get("cache_read_tokens", 0),
                       u.get("output_tokens", 0) + u.get("thinking_tokens", 0), error=error)
     if kind == "claude-json":
-        try:
-            d = json.loads(out.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            return Result(out.strip())
+        for line in reversed(out.splitlines()):
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and ("result" in d or "is_error" in d or
+                                        d.get("type") == "result" or d.get("error")):
+                break
+        else:
+            return Result("", error=out.strip() or "Missing Claude JSON result")
         u = d.get("usage") or {}
         tin = (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
                + u.get("cache_creation_input_tokens", 0))
-        return Result(str(d.get("result") or "").strip(), tin, u.get("output_tokens", 0), 0.0,
-                      float(d.get("total_cost_usd") or 0.0))
+        text = str(d.get("result") or "").strip()
+        error = ""
+        if d.get("is_error") or d.get("error") or str(d.get("subtype", "")).startswith("error"):
+            error = str(d.get("error") or d.get("errors") or text or d.get("subtype") or
+                        "Claude reported an error")
+        return Result(text, tin, u.get("output_tokens", 0), 0.0,
+                      float(d.get("total_cost_usd") or 0.0), error)
     if kind == "opencode-json":
         texts, tin, tout, cost, other, error = [], 0, 0, 0.0, [], ""
         for line in out.splitlines():
@@ -340,6 +373,8 @@ def parse_output(kind: str, out: str) -> Result:
             except ValueError:
                 if line.strip():
                     other.append(line)
+                continue
+            if not isinstance(ev, dict):
                 continue
             part = ev.get("part") or {}
             if ev.get("type") == "text" and part.get("text"):
@@ -380,7 +415,8 @@ def parse_output(kind: str, out: str) -> Result:
                 errors.append(f"Error: {str((inner.get('error') or {}).get('message') or inner)[:500]}")
         # A run stopped at its time limit has no result line: what it had said by then stands in.
         final = final or "".join(said).strip()
-        return Result("\n\n".join([final, *dict.fromkeys(errors), *other]).strip(), tin, tout)
+        return Result("\n\n".join([final, *dict.fromkeys(errors), *other]).strip(), tin, tout,
+                      error="\n".join(dict.fromkeys(errors)))
     if kind == "codex-json":
         said, errors, tin, tout, other = "", [], 0, 0, []
         for line in out.splitlines():
@@ -390,24 +426,30 @@ def parse_output(kind: str, out: str) -> Result:
                 if line.strip():
                     other.append(line)
                 continue
+            if not isinstance(ev, dict):
+                continue
             item = ev.get("item") or {}
             if ev.get("type") == "item.completed" and item.get("type") == "agent_message":
                 said = str(item.get("text") or "").strip() or said  # the last message is the answer
             elif ev.get("type") == "turn.completed":
+                errors.clear()  # recoverable transport errors can precede a completed turn
                 u = ev.get("usage") or {}
                 tin += u.get("input_tokens", 0)
                 tout += u.get("output_tokens", 0)
             elif ev.get("type") in ("error", "turn.failed"):
                 msg = ev.get("message") or (ev.get("error") or {}).get("message") or json.dumps(ev)
                 errors.append(f"Error: {str(msg)[:500]}")
-        return Result("\n\n".join([said, *errors, *other]).strip(), tin, tout)
+        return Result("\n\n".join([said, *errors, *other]).strip(), tin, tout,
+                      error="\n".join(errors))
     return Result(out.strip())
 
 def environ(c: dict, cwd: str | None) -> dict:
     """The environment a command backend (and an agent's check) runs with: env_unset removed,
     then the backend's env table added, with "{cwd}" replaced by the task's workspace."""
     drop = set(c.get("env_unset", ["ANTHROPIC_API_KEY", "ELVES_TOKEN", "ELVES_READER_TOKEN",
-                                    "ELVES_VIEW_TOKEN"]))
+                                    "ELVES_VIEW_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
+                                    "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+                                    "SSH_AUTH_SOCK", "GIT_ASKPASS"]))
     env = {k: v for k, v in os.environ.items() if k not in drop}
     for k, v in c.get("env", {}).items():
         if "{cwd}" not in v or cwd:

@@ -73,12 +73,12 @@ def names(cfg: dict, role: str) -> list[str]:
     v = cfg["roles"].get(role) or []
     return [v] if isinstance(v, str) else [n for n in v if n]
 
-def available(name, cfg, conn, state: State, run_start: str, now: datetime, down=()) -> bool:
+def available(name, cfg, conn, state: State | None, run_start: str, now: datetime, down=()) -> bool:
     c = cfg["backends"].get(name)
     if not c or not c.get("enabled", True) or name in down:
         return False
     if c["type"] == "anthropic_api":
-        return state.tonight_left > MIN_USD
+        return state is not None and state.tonight_left > MIN_USD
     if c["type"] == "command":
         return (in_window(c.get("window"), now.hour)
                 and db.runs_since(conn, name, run_start) < c.get("max_runs_per_night", 5))
@@ -91,14 +91,14 @@ def local_search(cfg: dict, name: str | None) -> bool:
 
 def route(task, cfg: dict, state: State, ok) -> Route | None:
     """ok(name) says whether a backend can be used right now. None = leave queued."""
+    if task["tier"] == "agent":
+        return agent_route(task, cfg, ok)
     r, lim = cfg["roles"], cfg["limits"]
     local = r["local"] if ok(r["local"]) else None
     frontiers = [r["frontier_api"], *names(cfg, "frontier_sub")]
     frontier = next((n for n in frontiers if n and ok(n)), None)
     second = next((n for n in names(cfg, "second_opinion") + names(cfg, "stand_in") if ok(n)), None)
 
-    if task["tier"] == "agent":  # opt-in only: these backends can run commands
-        return agent_route(task, cfg, ok)
     fs = attachments.files(task)
     kinds = {f["kind"] for f in fs}
     needs = task["needs"] if "needs" in task.keys() else None

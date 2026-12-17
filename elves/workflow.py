@@ -318,6 +318,12 @@ FAILURES = (
     ("A backend errors (the model server is down, a tool crashed)",
      "One attempt lost, and the task waits for the next run. Three errors in a row rest that "
      "backend for the remainder of the run; an agent that worked and then failed doesn't count."),
+    ("Claude Code needs a new login before it can start",
+     "The task stays queued with its attempts intact. Sign in on the worker Mac with "
+     "claude auth login. The next run can try again."),
+    ("An agent reports a blocked push without an authorized target",
+     "The task stops and keeps its files. Use a read-only task or authorize one "
+     "owner/repo@branch for a push."),
     ("No backend can take the task now",
      "It stays queued: outside a backend's hours, out of its runs for the night, or tonight's "
      "API allowance is spent. Nothing is lost and no attempt is counted."),

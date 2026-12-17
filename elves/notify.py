@@ -16,9 +16,10 @@ def digest(cfg, conn, since: str, now: datetime | None = None) -> str:
              f"{sum(r['status'] == 'failed' for r in rows)} failed, {queued} still queued"]
     base = cfg["web"].get("public_url", "").rstrip("/")
     for r in rows:
-        if r["status"] in ("done", "failed"):
+        if r["status"] in ("done", "failed") or (r["status"] == "queued" and r["last_error"]):
             title = " ".join(r["prompt"].split())[:60]
-            tail = f" ({r['last_error'][:60]})" if r["status"] == "failed" and r["last_error"] else ""
+            error = " ".join((r["last_error"] or "").split())[:110]
+            tail = f" ({error})" if error and r["status"] != "done" else ""
             lines.append(f"  #{r['id']} {r['status']} [{r['backend'] or '-'}] {title}{tail}")
             if base:  # on its own line so Messages makes it tappable
                 lines.append(f"  {base}/t/{r['id']}")

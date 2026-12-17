@@ -1,10 +1,10 @@
 """The nightly run: drain the queue through plan -> execute -> review."""
 from __future__ import annotations
-import hashlib, re, subprocess, time, uuid
+import hashlib, os, re, subprocess, time, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from . import attachments, backends, db, policy, push, research, verify, webtools
-from .backends import BackendError, CeilingError, SpentError, TimedOut
+from .backends import BackendError, CeilingError, LoginRequired, SpentError, TimedOut
 
 PLAN_SYS = ("You are planning work that a smaller model will carry out. Do not do the task. "
             "Write a short numbered plan and the pitfalls to avoid. End with a section that starts "
@@ -97,6 +97,7 @@ CLASSIFY_SYS = (
     "does this GitHub repo do' WEB; 'explain how TCP works' ANSWER.")
 NEEDS = re.compile(r"\b(AGENT|TOOLS?|WEB|SEARCH|ANSWER)\b")
 NEEDS_MAP = {"TOOL": "agent", "TOOLS": "agent", "SEARCH": "web"}
+GITHUB_TASK = re.compile(r"\b(github|gh-pages|repos?|repositor(?:y|ies)|readme|git)\b", re.I)
 CODE_TASK = re.compile(
     r"\b(?:code|coding|codebase|script|program|package|app|software|command.line|cli|api|"
     r"repository|repo|github|bug|debug|unit tests?|test suite|refactor|python\d*|javascript|"
@@ -180,9 +181,12 @@ class Night:
     def state(self):
         return policy.snapshot(self.cfg, self.conn, self.now(), self.period_start)
 
-    def ok(self, name):
+    def ok(self, name, state=None):
+        # Only the API needs a budget lookup. Each route already has a fresh snapshot.
+        if state is None and self.cfg["backends"].get(name, {}).get("type") == "anthropic_api":
+            state = self.state()
         return name in self.backends and policy.available(
-            name, self.cfg, self.conn, self.state(), self.period_start, self.now(), self.down)
+            name, self.cfg, self.conn, state, self.period_start, self.now(), self.down)
 
     def call(self, name, task_id, role, prompt, system, cwd=None, files=(), args=()):
         kw = {k: v for k, v in (("cwd", cwd), ("files", files), ("args", args)) if v}
@@ -207,7 +211,10 @@ class Night:
                 spent(e.result)
             elif role == "execute" and self.cfg["backends"][name].get("trial_tasks"):
                 spent(backends.Result(""))  # failed starts also consume a trial slot
-            if outage(self.cfg["backends"].get(name, {}).get("type"), e):
+            if isinstance(e, LoginRequired):
+                self.down.add(name)
+                self.log(f"  {e} Skipping this backend for the rest of the run.")
+            elif outage(self.cfg["backends"].get(name, {}).get("type"), e):
                 self.errors[name] = self.errors.get(name, 0) + 1
                 if self.errors[name] >= DOWN_AFTER:
                     self.down.add(name)
@@ -218,6 +225,17 @@ class Night:
         if not res.text.strip():
             raise BackendError(f"{name}: empty response")
         return res.text
+
+    def _brief(self, task):
+        """Give writers, agents and reviewers the same account even across a handoff."""
+        text = task["prompt"]
+        owner = self.cfg.get("github", {}).get("owner")
+        if not owner or not (task["push_target"] or GITHUB_TASK.search(text)):
+            return text
+        text += (f"\n\nGitHub account for 'my repos' and other unspecified ownership: {owner}. "
+                 "Explicit owners and URLs take precedence. Never infer ownership from the OS "
+                 "login. Verify each repository's full_name. This identifies the account only.")
+        return text
 
     def size_up(self, task):
         """An auto task is sorted once, by a cheap local call: one that needs tools becomes an
@@ -241,10 +259,8 @@ class Night:
             return task
         m = NEEDS.search(reply.upper())
         needs = NEEDS_MAP.get(m.group(1), m.group(1).lower()) if m else "answer"
-        fields = {"needs": needs}
-        if needs == "agent":
-            fields["tier"] = "agent"
-        db.update(self.conn, task["id"], **fields)
+        if not db.classify(self.conn, task, needs):
+            return None  # the classification no longer applies to this row
         self.log(f"  #{task['id']} needs: {needs}")
         return db.get(self.conn, task["id"])
 
@@ -263,7 +279,8 @@ class Night:
                     and policy.names(self.cfg, "agent_review")):
                 return policy.Route(None, task["backend"], None)
             return None
-        r = policy.route(task, self.cfg, self.state(), self.ok)
+        state = self.state()
+        r = policy.route(task, self.cfg, state, lambda name: self.ok(name, state))
         if r and task["tier"] == "agent" and r.executor == self.cfg["roles"]["local_agent"]:
             # Only first attempts that would otherwise use the local agent are eligible.
             if not task["session"] and not task["push_target"] and CODE_TASK.search(task["prompt"]):
@@ -273,6 +290,8 @@ class Night:
     def process(self, task) -> str:
         """Returns the task's new status, or 'skipped' if nothing can take it tonight."""
         task = self.size_up(task)
+        if task is None:
+            return "skipped"
         tid = task["id"]
         r = self.route(task)
         if r is None or self.slow.get((tid, r.executor), 0) >= SLOW_TURNS:
@@ -295,7 +314,7 @@ class Night:
                 work.mkdir(parents=True, exist_ok=True)
                 cwd = work
             crit = (task["criteria"] or "").strip()
-            prompt = f"Task:\n{task['prompt']}"
+            prompt = f"Task:\n{self._brief(task)}"
             if crit:
                 prompt += f"\n\nThe task is done only when:\n{crit}"
             if attachments.files(task) and not task["pending_review"]:
@@ -322,6 +341,16 @@ class Night:
                         raise
                     self.log(f"  #{tid} checking final reply recovered after timeout")
                     answer = f"Recovered after {stopped}.\n\n{answer}"
+                if not task["push_target"] and (push.requests(answer) or
+                        re.search(r"(?im)^BLOCKED:[ \t]*PUSH_TARGET[ \t]*$", answer)):
+                    # A different model cannot grant permission. Don't spend a second
+                    # coding turn or report a skipped push as completed.
+                    reason = ("No push authorized. For a read-only task, omit PUSH. Otherwise "
+                              "authorize one owner/repo@branch on the agent task.")
+                    self._write_result(task, r.executor, answer, work, accepted=False, pushed=reason)
+                    db.update(self.conn, tid, status="failed", last_error=reason, pending_review=None)
+                    self.log(f"  #{tid} -> failed: {reason}")
+                    return "failed"
                 ok, check, feedback = self._verify(r.executor, work, answer)
                 review, reviewer = "", None
                 if ok:
@@ -343,9 +372,10 @@ class Night:
                 pushed = push.run(self.cfg, work, target, answer, env)
                 if pushed:
                     self.log(f"  #{tid} push: {pushed.splitlines()[0][:120]}")
+                failed_push = bool(target and not pushed.startswith("Pushed "))
                 self._write_result(task, r.executor, answer, work, check=check, pushed=pushed,
-                                   review=review, reviewer=reviewer)
-                if target and not pushed.startswith("Pushed "):
+                                   review=review, reviewer=reviewer, accepted=not failed_push)
+                if failed_push:
                     db.update(self.conn, tid, status="failed", last_error=pushed[:1000])
                     return "failed"
                 return self._done(task)
@@ -361,6 +391,13 @@ class Night:
             if review and not passed(review):
                 return self._retry(task, feedback=review,
                                    error=NOT_ACCEPTED + "rejected by the reviewer")
+        except LoginRequired as e:
+            # This was a zero-token startup failure. Keep the task's remaining attempts.
+            self.held.add(tid)
+            delay = db.iso(self.now() + RETRY_DELAY) if task["run_after"] else None
+            db.update(self.conn, tid, status="queued", last_error=str(e), run_after=delay)
+            self.log(f"  #{tid} -> queued: {e}")
+            return "retried"
         except CeilingError as e:  # trying again would only be refused again
             db.update(self.conn, tid, status="failed", last_error=str(e)[:1000])
             self.log(f"  #{tid} -> failed: {e}")
@@ -390,12 +427,15 @@ class Night:
         """The reviewer's reply and who gave it. A reviewer that can't answer (a flat-rate
         plan out of quota, say) doesn't cost the task an attempt: roles.stand_in reviews
         instead, then the local reviewer, and only the last one's failure is the task's."""
+        if not r.reviewer:
+            return "", None
         roles, tid = self.cfg["roles"], task["id"]
         spare = roles.get("local_review") or roles["local"]
-        after = (*policy.names(self.cfg, "stand_in"), spare) if r.reviewer else ()
+        after = (*policy.names(self.cfg, "second_opinion"),
+                 *policy.names(self.cfg, "stand_in"), spare)
         names = [n for n in dict.fromkeys((r.reviewer, *after)) if n and self.ok(n)]
         done_when = f"\n\nDone when:\n{crit}" if crit else ""
-        prompt = f"Task:\n{task['prompt']}{done_when}\n\nResult:\n{answer}"
+        prompt = f"Task:\n{self._brief(task)}{done_when}\n\nResult:\n{answer}"
         for i, name in enumerate(names):
             db.update(self.conn, tid, status="review")
             try:
@@ -410,9 +450,7 @@ class Night:
                     raise
                 self.log(f"  #{tid}: reviewer {name} failed ({str(e)[:100]}); "
                          f"{names[i + 1]} reviews instead")
-        if r.reviewer:
-            raise BackendError("No reviewer available for this answer")
-        return "", None
+        raise BackendError("No reviewer available for this answer")
 
     def _side(self, tid, kind) -> Path:
         """A file night-elves keeps about an agent task, beside its workspace and out of the
@@ -465,7 +503,7 @@ class Night:
         if not policy.names(self.cfg, "agent_review") or not policy.is_local_agent(self.cfg, executor):
             return "", None
         done_when = f"\n\nDone when:\n{crit}" if crit else ""
-        prompt = (f"Task:\n{task['prompt']}{done_when}\n\nThe end of the agent's reply:\n"
+        prompt = (f"Task:\n{self._brief(task)}{done_when}\n\nThe end of the agent's reply:\n"
                   f"{answer.strip()[-3000:]}\n\nIts check, as night-elves ran it:\n{check}")
         db.update(self.conn, task["id"], status="review")
         review, name = self._manage("agent_review", executor, task, "review", prompt,
@@ -497,12 +535,12 @@ class Night:
         why, _, said = side.read_text().partition("\n\n")
         side.unlink()
         note, _ = self._manage("agent_handoff", executor, task, "handoff",
-                               f"Task:\n{task['prompt']}\n\nWhy the run stopped: {why}\n\n"
+                               f"Task:\n{self._brief(task)}\n\nWhy the run stopped: {why}\n\n"
                                f"The end of what the agent printed:\n{said}", HANDOFF_SYS, work)
         return ("Someone with more experience read your workspace after that run stopped, and "
                 f"left you this note:\n{note}") if note else ""
 
-    def _research(self, task, executor, prompt, files) -> str:
+    def _research(self, task, executor, prompt, files) -> tuple[str, str]:
         """A local model that can search does the task as staged research (see research.py),
         unless it judges that the task needs none; a task sized up as needing the web always
         gets it. The claims are checked by the same model in a call of its own, or by the
@@ -529,7 +567,7 @@ class Night:
             other = self.cfg["backends"][writer].get("check_with")
             checker = other if other and self.ok(other) else writer
             return research.run(
-                prompt, task["prompt"],
+                prompt, self._brief(task),
                 lambda p, system: self.call(writer, tid, "execute", p, system, files=files),
                 lambda p, system: self.call(checker, tid, "review", p, system),
                 session, opts, must=must, checker=checker, plan=plan)
@@ -571,11 +609,21 @@ class Night:
         contract = CONTRACT.format(minutes=max(self.cfg["limits"]["check_timeout"] // 60, 1))
         if task["push_target"]:
             contract += "\n\n" + push.NOTE.format(target=task["push_target"])
+        else:
+            contract += ("\n\nNo GitHub writes are authorized. Never seek credentials or attempt "
+                         "a push. For local or read-only work omit PUSH. If a required push "
+                         "is blocked, put BLOCKED: PUSH_TARGET on its own line before STATUS: "
+                         "INCOMPLETE and explain what remains.")
+        inventory = self.cfg.get("github", {}).get("inventory_command")
+        if inventory and GITHUB_TASK.search(task["prompt"]) and not attachments.files(task):
+            contract += ("\nFor an inventory of the owner's public repositories, when network "
+                         f"access is appropriate, use `{inventory}`. It handles pagination.")
         system = AGENT_SYS + (f" {c['notes']}" if c.get("notes") else "") + "\n\n" + contract
         fresh = c.get("session_args")
         resume = c.get("resume_args", fresh)
         def fill(args, sid):
             return [a.replace("{session}", sid).replace("{session_hex}", sid.replace("-", ""))
+                    .replace("{task_id}", str(tid))
                     for a in args]
         held, _, sid = (task["session"] or "").partition(" ")
         # Some failures leave a session that can't go on (opencode can't compact a full one):
@@ -642,9 +690,15 @@ class Night:
         path = out / f"{tid}.md"
         files = ""
         if work:
-            rels = (p.relative_to(work) for p in work.rglob("*") if p.is_file())
-            names = sorted(str(r) for r in rels
-                           if not any(s.startswith(".") or s in SKIP_LISTING for s in r.parts))
+            names = []
+            for root, dirs, entries in os.walk(work):
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_LISTING
+                           and not d.endswith(".gitdir")]
+                for name in entries:
+                    entry = Path(root) / name
+                    if not name.startswith(".") and entry.is_file():
+                        names.append(str(entry.relative_to(work)))
+            names.sort()
             files = (f"\n## Files in {work}\n\n" + "".join(f"- {n}\n" for n in names[:200])
                      if names else f"\n## Files\n\nNothing was saved in {work}.\n")
             if names:

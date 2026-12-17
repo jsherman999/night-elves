@@ -48,6 +48,26 @@ vision = true
 max_tokens = 16384                        # thinking models spend part of this reasoning
 timeout = 3600
 
+[backends.qwen4]                         # optional llama.cpp service on the Studio
+enabled = false
+type = "openai_compat"
+service_name = "Qwen4"
+base_url = "http://127.0.0.1:18946/v1"
+model = "qwen4-35b-a3b"
+vision = true
+max_tokens = 16384
+timeout = 600
+
+[backends.qwen4_research]                # separate ledger for a bounded research trial
+enabled = false
+type = "openai_compat"
+base_url = "http://127.0.0.1:18946/v1"
+model = "qwen4-35b-a3b"
+max_tokens = 16384
+timeout = 600
+trial_tasks = 5
+check_with = "local"                     # the primary local backend also provides search_url
+
 [backends.claude_api]
 type = "anthropic_api"
 model = "claude-opus-5-5"
@@ -68,8 +88,8 @@ argv = ["claude", "-p", "{prompt}"]
 window = [1, 5]                           # local hours it may run: 01:00 up to 05:00
 max_runs_per_night = 5
 timeout = 1800
-# env_unset = ["ANTHROPIC_API_KEY"]       # the default for command backends: keeps `claude -p` on
-                                          # the subscription instead of billing the API key
+# The default env_unset removes ANTHROPIC_API_KEY, Night Elves and GitHub tokens,
+# SSH_AUTH_SOCK and GIT_ASKPASS. Setting env_unset replaces the full list.
 
 [backends.claude_agent]                   # agent tier only: Claude Code that may run commands
 type = "command"                          # prompt goes on stdin; cwd is ~/.night-elves/work/<id>
@@ -98,7 +118,7 @@ argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",  # Anthro
         "opencode", "run", "--standalone", "--auto", "--format", "json",  # runtime
         "-m", "lmstudio/qwen3.8-27b"]
 output = "opencode-json"                  # records its token counts
-session_args = ["--session", "ses_{session_hex}"]  # the same id creates, then continues, a session
+session_args = ["--session", "ses_{session_hex}", "--title", "Night Elves #{task_id}"]
 new_session_on = ["compaction"]           # an error with this text: don't continue that session
 max_runs_per_night = 10                   # no window: it runs any time, like the local model
 timeout = 1800                            # hard limit in seconds per local agent turn
@@ -111,6 +131,33 @@ sandbox Chromium only starts as chromium.launch({ args: ['--single-process'] }).
 OPENCODE_CONFIG = "~/.night-elves/opencode.json"   # copy of opencode.example.json
 XDG_CONFIG_HOME = "{cwd}/.cache/config"
 XDG_DATA_HOME = "{cwd}/.cache/data"       # sessions live here, so a retry can continue one
+XDG_STATE_HOME = "{cwd}/.cache/state"
+XDG_CACHE_HOME = "{cwd}/.cache"
+UV_CACHE_DIR = "{cwd}/.cache/uv"
+PIP_CACHE_DIR = "{cwd}/.cache/pip"
+npm_config_cache = "{cwd}/.cache/npm"
+CARGO_HOME = "{cwd}/.cache/cargo"
+
+[backends.inkling_trial]                 # optional first coding turn, same sandbox as local_agent
+enabled = false
+type = "command"
+argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",
+        "opencode", "run", "--standalone", "--auto", "--format", "json",
+        "-m", "inkling/inkling-2-mini-metal"]
+output = "opencode-json"
+session_args = ["--session", "ses_{session_hex}", "--title", "Night Elves #{task_id}"]
+new_session_on = ["compaction"]
+service_name = "Inkling"
+service_url = "http://127.0.0.1:8766/v1/models"
+trial_tasks = 5
+max_runs_per_night = 5
+timeout = 1800
+stall_timeout = 720
+
+[backends.inkling_trial.env]
+OPENCODE_CONFIG = "~/.night-elves/opencode.json"
+XDG_CONFIG_HOME = "{cwd}/.cache/config"
+XDG_DATA_HOME = "{cwd}/.cache/data"
 XDG_STATE_HOME = "{cwd}/.cache/state"
 XDG_CACHE_HOME = "{cwd}/.cache"
 UV_CACHE_DIR = "{cwd}/.cache/uv"
@@ -218,6 +265,10 @@ stand_in = ""                # "cmd_review": reviews and manages when the one na
                              # second_opinion) is out of runs, down, or fails
 classifier = ""              # sizes up auto tasks as agent / web / answer; "" = local, "off"
 guide = ""                   # writes a task's Guide / fix; "" = frontier_sub, else frontier_api
+
+[github]
+owner = ""                   # default for "my repos". Explicit owners and URLs take precedence.
+inventory_command = ""       # optional public listing hint for agents, never run by the host
 
 [push]
 owners = []                  # allowed GitHub owners. Each push also needs --push-to owner/repo@branch
