@@ -3,105 +3,63 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from html import escape as e
+from pathlib import Path
 from urllib.parse import quote
 from . import attachments, db, md
 
-CSS = """
-:root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1f;--mute:#6b6b70;--line:#e3e1dc;--accent:#4b5bd6;
---queued:#8a6d00;--queued-bg:#fff4cc;--run:#1f5fbf;--run-bg:#dde9ff;--done:#1d7a3a;--done-bg:#dcf3e3;
---bad:#b3261e;--bad-bg:#fde2df;--off:#6b6b70;--off-bg:#ecebe8;--edge:#bdb9b0;--on-accent:#fff}
-@media (prefers-color-scheme:dark){:root{--bg:#141416;--card:#1e1e21;--ink:#ececef;--mute:#9a9aa2;
---line:#313136;--accent:#8f9bff;--queued:#f0cc5a;--queued-bg:#3a3014;--run:#8fb6ff;--run-bg:#1b2c4a;
---done:#7fd69a;--done-bg:#173322;--bad:#ff8f86;--bad-bg:#45201d;--off:#a6a6ad;--off-bg:#2a2a2e;
---edge:#5a5a64;--on-accent:#11121c}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,system-ui,sans-serif}
-main{max-width:40em;margin:0 auto;padding:16px 16px 48px}
-h1{font-size:1.4em;margin:.2em 0 .6em}h2{font-size:.8em;text-transform:uppercase;letter-spacing:.06em;
-color:var(--mute);margin:1.6em 0 .5em}
-a{color:var(--accent);text-decoration:none}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
-.row{display:block;color:inherit;padding:10px 14px;border-top:1px solid var(--line)}
-.row:first-child{border-top:0}.list{padding:0;overflow:hidden}
-.row.act{display:flex;gap:10px;align-items:center}.row.act>a{flex:1;min-width:0;color:inherit}
-.row.act form{margin:0}button.mini{width:auto;margin:0;padding:4px 10px;font-size:.8em}
-.snip{font-size:.85em;color:var(--mute);margin-top:2px;overflow-wrap:anywhere}
-.search{display:flex;gap:8px}.search input{flex:1}.search button{width:auto}
-.top{display:flex;gap:8px;align-items:center;font-size:.85em;color:var(--mute)}
-.top b{color:var(--ink)}.txt{margin-top:2px;overflow-wrap:anywhere}
-.pill{font-size:.75em;font-weight:600;padding:1px 8px;border-radius:99px}
-.queued{color:var(--queued);background:var(--queued-bg)}.planning,.running,.review{color:var(--run);
-background:var(--run-bg)}.done{color:var(--done);background:var(--done-bg)}
-.failed{color:var(--bad);background:var(--bad-bg)}.cancelled{color:var(--off);background:var(--off-bg)}
-textarea,input,select,button{font:inherit;color:inherit;width:100%;margin:.25em 0;padding:9px 10px;
-border:1px solid var(--line);border-radius:9px;background:var(--card)}
-button{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:600;cursor:pointer}
-button:hover{filter:brightness(1.08)}
-button.quiet{background:transparent;color:var(--ink);border-color:var(--edge)}
-button.danger{background:transparent;color:var(--bad);border-color:var(--bad)}
-button.quiet:hover{background:var(--off-bg);filter:none}button.danger:hover{background:var(--bad-bg);filter:none}
-:is(a,button,input,textarea,select,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}.acts{display:grid;gap:4px;margin-top:8px}
-.msg{background:var(--run-bg);color:var(--run);border-radius:9px;padding:8px 12px;margin-bottom:12px}
-.err{color:var(--bad)}.mute{color:var(--mute);font-size:.9em}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,Menlo,monospace;margin:0}
-label{font-size:.85em;color:var(--mute)}
-.hint{font-size:.85em;color:var(--mute);margin:.1em 0 .4em}
-input[type=file]{padding:7px 10px}
-.md{overflow-wrap:anywhere}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
-.md h1,.md h2,.md h3,.md h4,.md h5,.md h6{font-size:1.05em;margin:1.1em 0 .4em;text-transform:none;
-letter-spacing:0;color:var(--ink)}.md h1{font-size:1.25em}.md h2{font-size:1.12em}
-.md p,.md ul,.md ol,.md blockquote,.md pre,.md .tbl{margin:.55em 0}.md ul,.md ol{padding-left:1.4em}
-.md li{margin:.15em 0}.md li>ul,.md li>ol{margin:.15em 0}
-.md code{font:.88em ui-monospace,Menlo,monospace;background:var(--off-bg);padding:.1em .35em;
-border-radius:5px}.md pre{background:var(--off-bg);padding:10px 12px;border-radius:9px;overflow-x:auto}
-.md pre code{background:none;padding:0;font-size:13px;white-space:pre}
-.md blockquote{border-left:3px solid var(--line);padding-left:10px;color:var(--mute)}
-.md hr{border:0;border-top:1px solid var(--line);margin:1em 0}
-.md .tbl{overflow-x:auto;max-width:100%}.md table{border-collapse:collapse;font-size:.92em;width:max-content}
-.md th,.md td{border:1px solid var(--line);padding:4px 8px;vertical-align:top;text-align:left;
-max-width:18em;overflow-wrap:break-word}
-.md th{background:var(--off-bg)}
-.imgs{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin:.6em 0}
-.imgs img{width:100%;height:160px;object-fit:cover;object-position:top;border-radius:9px;
-border:1px solid var(--line);background:var(--card);display:block}
-.use{font-size:.85em;color:var(--mute);margin:.2em 0}.use b{color:var(--ink);font-weight:600}
-.scroll{overflow-x:auto;padding:0}
-.th{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}.th h1{margin:0;flex:1;min-width:6em}
-.task .acts{display:flex;flex-wrap:wrap;gap:8px;flex:1 1 100%;margin:0}.task .acts form{flex:1;margin:0}
-.task .acts button,.task .acts p{margin:0}
-.facts{display:flex;flex-wrap:wrap;gap:8px 26px;margin:.7em 0 .5em}
-.facts dt{font-size:.75em;color:var(--mute)}.facts dd{margin:0;font-size:.92em;overflow-wrap:anywhere}
-.alert{background:var(--bad-bg);color:var(--bad);border-radius:9px;padding:8px 12px;margin:.6em 0;
-overflow-wrap:anywhere}
-.tp{display:grid;grid-template-columns:minmax(0,1fr);gap:0 28px;align-items:start}
-.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}.btns button{margin:0}
-.help{font-size:.82em;color:var(--mute);margin:.6em 0 0}
-.calls{list-style:none;margin:0;padding:0}.calls li{padding:8px 14px;border-top:1px solid var(--line)}
-.calls li:first-child{border-top:0}.calls .l1{display:flex;gap:12px;justify-content:space-between}
-.calls .l1 span{font-variant-numeric:tabular-nums;white-space:nowrap}
-.calls .l2{font-size:.82em;color:var(--mute)}
-details.fold{border:1px solid var(--line);border-radius:12px;background:var(--card);margin:.5em 0}
-details.fold>summary{cursor:pointer;padding:9px 14px;font-weight:600;font-size:.92em;border-radius:12px}
-details.fold>pre{padding:0 14px 12px}details.fold>pre.log{max-height:26em;overflow:auto;font-size:12px}
-.guide{border-left:3px solid var(--accent);padding-left:12px;margin:0 0 .9em}.guide p{margin:.2em 0 .5em}
-@media (min-width:900px){main{max-width:min(1400px,94vw);padding:24px 32px 64px}
-.home{display:grid;grid-template-columns:minmax(300px,24em) minmax(0,1fr);gap:28px;align-items:start}
-.home>form{position:sticky;top:16px}.home h2:first-child{margin-top:.2em}
-.imgs{grid-template-columns:repeat(auto-fill,minmax(180px,1fr))}.imgs img{height:220px}
-.task button{width:auto;padding:8px 18px}.task .acts{flex:0 1 auto}.task .acts form{flex:none}
-.tp{grid-template-columns:minmax(0,1fr) minmax(22em,31em)}
-.tp-task{grid-column:1;grid-row:1}.tp-side{grid-column:2;grid-row:1/span 2}.tp-result{grid-column:1;grid-row:2}
-.tp>div>h2:first-child{margin-top:1.1em}}
-"""
+CSS = Path(__file__).with_name("ui.css").read_text(encoding="utf-8")
+JS = Path(__file__).with_name("ui.js").read_text(encoding="utf-8")
 
-def page(title: str, body: str, msg: str | None = None) -> str:
+# Small line icons keep the web UI self-contained on an offline LAN.
+ICONS = {
+    "task": "M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3 M9 3h6v4H9z M8 12h8 M8 16h5",
+    "settings": "M3 7h3m5 0h10M3 17h10m5 0h3 M6 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0 M13 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0",
+    "history": "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l3 2",
+    "clip": "M20 12l-8 8a6 6 0 0 1-8-9l8-8a4 4 0 1 1 6 6l-8 8a2 2 0 0 1-3-3l8-8",
+    "file": "M5 2h9l5 5v15H5zM14 2v6h5M8 13h8m-8 4h6",
+    "open": "M7 17 18 6M7 6h11v11",
+    "note": "M21 11.5a9 9 0 0 1-12 8.6L3 22l1.6-5.6A9 9 0 1 1 21 11.5Z M8 11h8m-4-4v8",
+    "play": "M6 4v16l13-8z",
+    "result": "M8 12l3 3 6-6M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0",
+}
+
+def icon(name: str) -> str:
+    return ('<svg class=ico viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            f'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{ICONS[name]}"/></svg>')
+
+def navigation(section: str, readonly: bool) -> str:
+    links = [("/dashboard", "Dashboard"), ("/workflow", "Workflow")]
+    if not readonly:
+        links.insert(0, ("/", "Queue"))
+    tabs = "".join(f'<a{" aria-current=page" if section == label else ""} href={url}>{label}</a>'
+                   for url, label in links)
+    new = "" if readonly else "<a class=create href=/#new-task>New task</a>"
+    return ('<header class=site><nav class=nav aria-label="Main">'
+            '<a class=brand href=/><img src=/icon.png width=34 height=34 alt="">Night Elves</a>'
+            f'<div class=links>{tabs}</div>{new}</nav></header>')
+
+def page(title: str, body: str, msg: str | None = None, *, section="", readonly=False) -> str:
     flash = f'<div class=msg role=status>{e(msg)}</div>' if msg else ""
-    return ('<!doctype html><html lang=en><meta charset=utf-8>'
+    nav = navigation(section, readonly) if section else ""
+    script = f"<script>{JS}</script>" if section in ("Queue", "Dashboard") else ""
+    return ('<!doctype html><html lang=en><head><meta charset=utf-8>'
             '<meta name=viewport content="width=device-width,initial-scale=1">'
             '<meta name=apple-mobile-web-app-title content="Elves">'
             '<link rel=apple-touch-icon href=/apple-touch-icon.png><link rel=icon href=/icon.png>'
-            f'<title>{e(title)}</title><style>{CSS}</style><main>{flash}{body}</main></html>')
+            f'<title>{e(title)} · Night Elves</title><style>{CSS}</style></head>'
+            f'<body>{nav}<main>{flash}{body}</main>{script}</body></html>')
+
+def sign_in(error=None, *, view=False):
+    label = "View token" if view else "Token"
+    help_text = ("The view token gives read-only access. Use the main site to manage tasks." if view
+                 else "This browser stays signed in for a year. Changing the token signs everyone out.")
+    err = f'<p class=err role=alert>{e(error)}</p>' if error else ""
+    return page("Sign in", f"""<div class=auth><section class=card>
+<h1 class=brand><img src=/icon.png width=38 height=38 alt="">Night Elves</h1>{err}
+<form method=post action=/login>
+<label for=token>{label} (ELVES_{'VIEW_' if view else ''}TOKEN on the Studio)</label>
+<input id=token name=token type=password autocomplete=current-password required autofocus>
+<button>Sign in</button></form><p class=mute>{help_text}</p></section></div>""")
 
 def local(utc_iso: str) -> datetime:
     return datetime.fromisoformat(utc_iso.replace("Z", "+00:00")).astimezone()
@@ -112,26 +70,13 @@ def when_text(t) -> str:
     return f"{local(t['updated_at']):%a %H:%M}"
 
 def login(error: str | None = None) -> str:
-    err = f'<p class=err>{e(error)}</p>' if error else ""
-    return page("Night Elves", f"""<h1>night-elves</h1>{err}
-<form method=post action=/login class=card>
-<label for=token>Token (ELVES_TOKEN on the Studio)</label>
-<input id=token name=token type=password autocomplete=current-password required autofocus>
-<button>Sign in</button></form>
-<p class=mute>This browser stays signed in for a year. Changing the token signs everyone out.</p>""")
+    return sign_in(error)
 
 TIER_HELP = {
-    "auto": "Elves pick: usually the local model, with Claude planning and checking in the second "
-            "half of the billing cycle. Images and PDFs go to the local vision model if there is "
-            "one, else Claude. Tasks that fail locally twice go to Claude.",
-    "local": "Only the Studio's local models. Free, runs any time. Researches on the web in "
-             "checked stages when that is set up. Images and PDFs of up to 20 pages go to the local vision "
-             "model, if one is set up.",
-    "frontier": "Claude does the whole task, in the overnight window while tonight's allowance lasts.",
-    "agent": "An agent with tools in a sandbox: runs commands, writes files, builds small apps, "
-             "works through big data files, and must pass its own check. The local agent goes "
-             "first when one is set up; Claude Code takes priority 1-3 tasks and ones the local "
-             "agent failed twice, in the overnight window, a few per night.",
+    "auto": "Night Elves chooses an agent, a research model or a written answer based on the task.",
+    "local": "Use only local models on the Studio. Images and PDFs need a vision model.",
+    "frontier": "Claude handles the task overnight, subject to the spending limit.",
+    "agent": "A sandboxed agent runs tools, writes files and checks its work. Priority 1–3 may use a hosted agent.",
 }
 TIER_OPTS = tuple(TIER_HELP)
 _TIER_JS = ("var h={" + ",".join(f"{t}:{json.dumps(v)}" for t, v in TIER_HELP.items()) + "};"
@@ -145,6 +90,33 @@ def tier_select(current="auto") -> str:
 
 def tier_help(current="auto") -> str:
     return f"<p class=hint id=tierhelp>{e(TIER_HELP.get(current, ''))}</p>"
+
+def text_field(name, label, value="", *, placeholder="", rows=3, cap=12, required=False):
+    """Grow with the text. Without JS, rows and the native resize handle still work."""
+    return (f'<div><div class=fieldhead><label for={name}>{label}</label></div>'
+            f'<textarea id={name} name={name} rows={rows} data-lines={cap}'
+            f' placeholder="{e(placeholder)}"{" required" if required else ""}>{e(value or "")}</textarea></div>')
+
+def settings(t=None):
+    tier, priority, at = "auto", 5, ""
+    if t is not None:
+        tier, priority = t["tier"], t["priority"]
+        if t["run_after"]:
+            at = f"{local(t['run_after']):%Y-%m-%d %H:%M}"
+    compact = t is None
+    clock = f"""<div><label for=at>Run at <span class=optional>(optional)</span></label>
+<input id=at name=at value="{e(at)}" placeholder="Nightly run" aria-describedby=clock-hint></div>"""
+    return f"""<div><div class={'two' if compact else 'settings'}>
+<div><label for=tier>Tier</label>{tier_select(tier)}</div>
+<div><label for=priority>Priority <span class=optional>(1 first)</span></label>
+<input id=priority name=priority type=number min=1 max=9 value={priority} required></div>
+{'' if compact else clock}</div>{tier_help(tier)}</div>
+<div class=clock-note>{clock if compact else ''}<p class=hint id=clock-hint>For the nightly run, leave the time blank. You can also enter 2pm or 2026-12-20 07:05.</p></div>"""
+
+def push_field():
+    return """<details class=permit><summary>Authorize a GitHub push</summary>
+<label for=push_target>Agent tasks only. Leave blank to keep changes local.</label>
+<input id=push_target name=push_target placeholder="owner/repo@branch" autocomplete=off></details>"""
 
 def duration(secs) -> str:
     if secs is None:
@@ -203,7 +175,7 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
     def section(name, items, empty, act=None, snippets=None):
         inner = "".join(row(t, usage.get(t["id"]), act, (snippets or {}).get(t["id"]))
                         for t in items) or f'<div class="row mute">{empty}</div>'
-        return f"<h2>{name}</h2><div class='card list'>{inner}</div>"
+        return f"<h2>{name} <span class=count>{len(items)}</span></h2><div class='card list'>{inner}</div>"
     extra = ""
     if found is not None:
         extra += section(f"Matches for “{e(q)}”", [t for t, _ in found],
@@ -214,37 +186,34 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
     if archived is not None:
         extra += section("Archived", archived, "Nothing archived.", "unarchive")
         extra += "<p class=hint><a href=/>Hide archived</a></p>"
-    access = ("<p class=hint>Full control from the home LAN</p>" if lan else
-              "<form method=post action=/logout><button class=quiet>Sign out</button></form>")
-    return page("Night Elves", f"""<h1>night-elves</h1><div class=home>
-<form method=post action=/tasks class=card enctype=multipart/form-data id=new-task>
-<textarea name=prompt rows=4 placeholder="What should the elves do?" required></textarea>
-<div class=two>{tier_select()}<input name=priority type=number min=1 max=9 value=5 aria-label=priority></div>
-{tier_help()}
-<input name=at placeholder="run at (optional): 01:30, 2pm, 2026-11-20 07:05">
-<textarea name=criteria rows=2 placeholder="Done when (optional): e.g. the tests pass and there is a screenshot of each form"></textarea>
-<input name=from id=from placeholder="Use results of tasks (optional): 9, 12">
-<details><summary>Authorize a GitHub push (agent only)</summary>
-<label for=push_target>Leave blank to keep changes local</label>
-<input id=push_target name=push_target placeholder="owner/repo@branch" autocomplete=off></details>
-<label for=files>Files or images (optional, up to {attachments.MAX_FILES})</label>
+    access = ("<p class=access>LAN · Full control</p>" if lan else
+              "<form method=post action=/logout><button class='quiet mini'>Sign out</button></form>")
+    return page("Queue", f"""<div class=heading><h1>Queue</h1>{access}</div>
+<div class=home><details class=card id=new-task open>
+<summary>{icon('task')}New task</summary>
+<form method=post action=/tasks class=fields enctype=multipart/form-data>
+{text_field('prompt','Prompt',placeholder='What should the elves do?',required=True,rows=4,cap=10)}
+{text_field('criteria','Done when',placeholder='How should the result be checked?',rows=2,cap=6)}
+{settings()}
+<div><label for=from>Use results from earlier tasks</label>
+<input name=from id=from placeholder="Task numbers, e.g. 9, 12"></div>
+<div><label for=files>Attachments <span class=optional>(up to {attachments.MAX_FILES})</span></label>
 <input id=files name=files type=file multiple>
-<p class=hint>Text files up to 200 KB work with any tier. Images and PDFs need Claude or the
-local vision model. Bigger or other kinds of files need agent.</p>
-<button>Queue it</button></form><div>
+<p class=hint>Use the agent tier for large files and archives. Images and PDFs need a vision model.</p></div>
+{push_field()}
+<button>Queue task</button></form></details>
+<div class=queue>
 <form method=get action=/ class=search role=search>
-<input name=q type=search value="{e(q)}" placeholder="Search past prompts and results" aria-label="Search past results">
+<input name=q type=search value="{e(q)}" placeholder="Search prompts and results" aria-label="Search past results">
 <button class=quiet>Search</button></form>
 {extra}
 {section("Running", running, "Nothing running.") if running else ""}
 {section("Waiting", waiting, "The queue is empty.")}
 {section("Recent", recent, "Nothing yet.", "archive")}
-{"" if archived is not None else "<p class=hint><a href=/?archived=1>Show archived tasks</a></p>"}
-<p class=hint><a href=/dashboard>Dashboard: model runs, cost, status and logs</a> ·
-<a href=/workflow>Explain workflow?</a></p>
-{access}</div></div>""", msg)
+{"" if archived is not None else "<div class=split><a href=/?archived=1>Show archived tasks</a></div>"}
+</div></div>""", msg, section="Queue")
 
-_USE_JS = ("var f=document.getElementById('from'),v=f.value.split(/[^0-9]+/).filter(Boolean);"
+_USE_JS = ("document.getElementById('new-task').open=true;var f=document.getElementById('from'),v=f.value.split(/[^0-9]+/).filter(Boolean);"
            "if(v.indexOf('%d')<0)v.push('%d');f.value=v.join(', ');"
            "f.scrollIntoView({block:'center'});this.textContent='Added'")
 
@@ -257,11 +226,14 @@ def row(t, u=None, act: str | None = None, snippet: str | None = None) -> str:
     if t["status"] in ("done", "failed") and (use := usage_line(t, u, short=True)):
         pri += f" · {use}"
     arch = "<span class='pill cancelled'>archived</span>" if t["archived"] else ""
+    summary = ' '.join(t['prompt'].split())
+    if len(summary) > 140:
+        summary = summary[:140].rsplit(' ', 1)[0] + '…'
     snip = f"<div class=snip>{e(snippet)}</div>" if snippet else ""
     inner = (f"<div class=top><b>#{t['id']}</b>"
              f"<span class='pill {e(t['status'])}'>{e(t['status'])}</span>{arch}"
              f"<span>{e(t['tier'])}{pri} · {e(when_text(t))}</span></div>"
-             f"<div class=txt>{e(' '.join(t['prompt'].split())[:140])}</div>{snip}")
+             f"<div class=txt>{e(summary)}</div>{snip}")
     if act == "use" and t["result_path"]:
         return (f"<div class='row act'><a href=/t/{t['id']}>{inner}</a>"
                 f"<button type=button class='quiet mini' aria-label='Use the result of #{t['id']}' "
@@ -279,7 +251,7 @@ def row(t, u=None, act: str | None = None, snippet: str | None = None) -> str:
 def run_record(t, detail: dict) -> str:
     """The record of a task's runs: each model call, the reviewer's or check's feedback, the
     manager's plan and the log lines that name the task. The long ones fold away."""
-    out = "<h2>Run record</h2>"
+    out = f"<section class='card history'><h2>{icon('history')}Run record</h2>"
     if calls := detail.get("calls"):
         rows = []
         for c in calls:
@@ -291,23 +263,26 @@ def run_record(t, detail: dict) -> str:
                         f"<span>{e(price)}</span></div><div class=l2>{local(c['ts']):%a %b %d %H:%M}"
                         + (f", {e(took)}" if took else "")
                         + f", {tokens(c['tokens_in'])} tokens in, {tokens(c['tokens_out'])} out</div></li>")
-        out += (f"<div class='card list'><ul class=calls aria-label='Model calls'>{''.join(rows)}</ul></div>"
-                "<p class=hint>Model calls, oldest first. Billed was charged to the API credit; "
-                "unbilled is what a subscription run would have cost at API prices.</p>")
+        out += (f"<ul class=calls aria-label='Model calls'>{''.join(rows)}</ul>"
+                "<p class=hint>Oldest first. Unbilled amounts are estimates for subscription runs.</p>")
     else:
-        out += "<p class=hint>No model has worked on this task yet.</p>"
+        if t["status"] in db.ACTIVE:
+            title, note = "In progress", "Model calls appear here as each step finishes."
+        elif t["status"] == "queued":
+            title, note = "Waiting to start", "Model calls and logs will appear here."
+        else:
+            title, note = "No calls recorded", "No model activity is available for this task."
+        out += f"<div class=stage><div><b>{title}</b><small>{note}</small></div></div>"
     if t["feedback"]:
-        out += ("<details class=fold open><summary>Feedback on the last attempt</summary>"
-                f"<pre>{e(t['feedback'])}</pre></details>")
+        out += ("<details class=fold id=feedback open><summary>Feedback on the last attempt</summary>"
+                f"<div class='md feedback'>{md.render(t['feedback'])}</div></details>")
     if detail.get("plan"):
         out += f"<details class=fold><summary>The manager's plan</summary><pre>{e(detail['plan'])}</pre></details>"
     log = detail.get("log") or []
     if log:
         out += (f"<details class=fold><summary>Log lines for this task ({len(log)})</summary>"
                 f"<pre class=log>{e(chr(10).join(log))}</pre></details>")
-    else:
-        out += "<p class=hint>Nothing in the logs names this task.</p>"
-    return out
+    return out + "</section>"
 
 def guide_block(g: dict | None) -> str:
     """What a Guide / fix has found so far (see guide.py)."""
@@ -316,8 +291,7 @@ def guide_block(g: dict | None) -> str:
     who = e(g.get("backend") or "the guide")
     if g["state"] == "pending":
         return (f"<p class=msg role=status>{who} is reading this run. The guide appears here when "
-                "it is written; this page checks every few seconds.</p>"
-                "<script>setTimeout(function(){location.replace(location.pathname)},6000)</script>")
+                "it is ready. Refresh pauses while you edit.</p>")
     if g["state"] == "failed":
         return (f"<p class=alert role=alert>The guide could not be written ({who}): "
                 f"{e(g.get('error') or 'no reason given')}</p>")
@@ -330,8 +304,8 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
          usage=None, detail: dict | None = None, guide: dict | None = None,
          readonly: bool = False, elsewhere: str = "") -> str:
     """One task: what it is, what to do with it, how its runs went, and its result. On a wide
-    screen the task and its result read down the left and the actions and run record sit
-    beside them; on a phone it is one column, with the result last.
+    screen the attachments, run record and follow-up actions sit to the right of the task.
+    On smaller screens those sections follow the result.
 
     detail: {"calls", "log", "plan"} for the run record. guide: the task's Guide / fix, if one
     was asked for. readonly: the page the view-only listener serves, with nothing to press and
@@ -341,8 +315,9 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 
     def button(action, label, cls="", confirm=None):
         js = f" onclick=\"return confirm('{e(confirm)}')\"" if confirm else ""
+        mark = icon("play") if action == "now" else ""
         return (f"<form method=post action=/tasks/{tid}><input type=hidden name=action value={action}>"
-                f"<button class='{cls}'{js}>{e(label)}</button></form>")
+                f"<button class='{cls}'{js}>{mark}{e(label)}</button></form>")
 
     acts = []
     if not readonly:
@@ -357,13 +332,15 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         if status in ("queued", "failed"):
             acts.append(button("cancel", "Cancel task", "danger", f"Cancel #{tid}?"))
         if status in db.ACTIVE:
-            acts.append("<p class=mute>A run is working on this task, so it can't be changed.</p>")
-    facts = [("Tier", t["tier"]), ("Priority", t["priority"]), ("From", t["source"]),
+            acts.append("<p class=mute>Editing is locked during a run.</p>")
+    sources = {"cli": "CLI", "web": "Web", "sms": "SMS"}
+    facts = [("Tier", t["tier"].capitalize()), ("Priority", t["priority"]),
+             ("Source", sources.get(t["source"], t["source"])),
              ("Added", f"{local(t['created_at']):%a %b %d %H:%M}")]
     if status == "queued":
-        facts.append(("Runs", when_text(t)))
+        facts.append(("Scheduled", f"{local(t['run_after']):%a %b %d %H:%M}" if t["run_after"] else "Nightly run"))
     if t["backend"]:
-        facts.append(("Ran on", t["backend"]))
+        facts.append(("Backend", t["backend"]))
     if "needs" in keys and t["needs"]:
         facts.append(("Sized up as", t["needs"]))
     if t["attempts"]:
@@ -372,96 +349,120 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         facts.append(("Ran out of time", f"{t['timeouts']}x"))
     if t["archived"]:
         facts.append(("Kept", "archived"))
-    head = (f"<div class=th><h1>#{tid} <span class='pill {e(status)}'>{e(status)}</span></h1>"
+    head = (f"<div class=th><h1>Task #{tid} <span class='pill {e(status)}'>{e(status)}</span></h1>"
             f"<div class=acts>{''.join(acts)}</div></div><dl class=facts>"
             + "".join(f"<div><dt>{e(k)}</dt><dd>{e(str(v))}</dd></div>" for k, v in facts) + "</dl>")
     if status not in ("queued", *db.ACTIVE):
-        head += usage_line(t, usage)
+        head += f"<div class=stats>{usage_line(t, usage)}</div>"
     if t["last_error"]:
-        head += f"<p class=alert>Last error: {e(t['last_error'])}</p>"
+        previous = status in db.ACTIVE
+        error = t["last_error"]
+        if detail is not None and t["feedback"] and error.startswith("not accepted: rejected by the reviewer"):
+            reason = "The reviewer requested changes to the last attempt."
+            if previous:
+                reason += " A retry is in progress."
+            body = f'{reason} <a href=#feedback>Read feedback</a>'
+        else:
+            label = "Previous attempt" if previous else "Last error"
+            body = f"<strong>{label}</strong> {e(error)}"
+        head += f"<p class={'msg' if previous else 'alert'}>{body}</p>"
 
-    # The task itself: its prompt (a form while it can still be edited) and its files.
-    fs = attachments.files(t)
+    # Keep previously submitted data and editable fields in one place.
+    main, side = [], []
     if readonly or status not in db.EDITABLE:
-        about = (f"<details class=fold{'' if result else ' open'}><summary>Prompt</summary>"
-                 f"<pre>{e(t['prompt'])}</pre></details>")
+        about = f'<div class=read>{e(t["prompt"])}</div>'
         if t["criteria"]:
-            about += f"<p><b>Done when:</b> {e(t['criteria'])}</p>"
+            about += f'<div class=label>Done when</div><div class=read>{e(t["criteria"])}</div>'
+        if t["push_target"] and not readonly:
+            about += f"<p class=hint>Push authorized for <code>{e(t['push_target'])}</code>.</p>"
+        main.append(f"""<details class=card{'' if result and status == 'done' else ' open'}>
+<summary>{icon('task')}Task details</summary><div><div class=label>Prompt</div>{about}</div></details>""")
     else:
-        at = f"{local(t['run_after']):%Y-%m-%d %H:%M}" if t["run_after"] else ""
-        about = f"""<form method=post action=/tasks/{tid} class=card>
+        permission = ""
+        if t["push_target"]:
+            permission = (f"<p class=alert>Push authorized for <code>{e(t['push_target'])}</code>. "
+                          "Saving or requeueing clears this permission unless you authorize it again.</p>")
+        main.append(f"""<form class=stack method=post action=/tasks/{tid} id=edit-task>
 <input type=hidden name=action value=save>
-<label for=prompt>Prompt</label><textarea id=prompt name=prompt rows=6 required>{e(t['prompt'])}</textarea>
-<div class=two><div><label for=tier>Tier</label>{tier_select(t['tier'])}</div>
-<div><label for=priority>Priority (1 = first)</label>
-<input id=priority name=priority type=number min=1 max=9 value={t['priority']}></div></div>
-{tier_help(t['tier'])}
-<label for=criteria>Done when (optional)</label>
-<textarea id=criteria name=criteria rows=2>{e(t['criteria'] or '')}</textarea>
-<label for=push_target>Authorize a GitHub push (agent only, blank keeps changes local)</label>
-<input id=push_target name=push_target placeholder="owner/repo@branch" autocomplete=off>
-<label for=at>Run at (empty = the nightly run)</label>
-<input id=at name=at value="{e(at)}" placeholder="01:30, 2pm, 2026-11-20 07:05">
-<div class=btns><button>Save changes</button></div></form>"""
-        if t["criteria"]:
-            about += f"<p class=mute><b>Done when:</b> {e(t['criteria'])}</p>"
-    if t["push_target"]:
-        about += f"<p>Push authorized for <code>{e(t['push_target'])}</code>. Saving edits or requeueing clears this permission unless reauthorized.</p>"
-    if fs and readonly:
-        about += f"<p class=mute>{len(fs)} attached file{'s' if len(fs) > 1 else ''} (not shown at this address).</p>"
-    elif fs:
-        imgs = [i for i, f in enumerate(fs, 1) if f["kind"] == "image"]
-        if imgs:
-            about += "<div class=imgs>" + "".join(
-                f"<a href=/t/{tid}/f/{i}><img src=/t/{tid}/f/{i} alt='{e(fs[i - 1]['name'])}' "
-                "loading=lazy></a>" for i in imgs) + "</div>"
-        others = [(i, f) for i, f in enumerate(fs, 1) if f["kind"] != "image"]
-        if others:
-            about += "<div class='card list'>" + "".join(
-                f"<a class=row href=/t/{tid}/f/{i}><b>{e(f['name'])}</b> "
-                f"<span class=mute>{e(f['kind'])} · {e(attachments.size_label(f.get('size')))}"
-                "</span></a>" for i, f in others) + "</div>"
+<section class=card><h2>{icon('task')}Task details</h2><div class=fields>
+{text_field('prompt','Prompt',t['prompt'],rows=7,cap=16,required=True)}
+{text_field('criteria','Done when',t['criteria'],placeholder='How should the result be checked?',cap=9)}
+</div></section>
+<section class=card><h2>{icon('settings')}Run settings</h2><div class=fields>
+{settings(t)}{permission}{push_field()}
+<div class=actions><span class=hint hidden>Unsaved changes</span>
+<button class=quiet type=reset hidden>Discard</button><button>Save changes</button></div>
+</div></section></form>""")
 
-    # Beside it: running it again, and the record of its runs.
-    side = ""
+    if fs := attachments.files(t):
+        if readonly:
+            files = (f'<p class=mute>{len(fs)} attached file{"s" if len(fs) > 1 else ""}. '
+                     'Open the main site to access files.</p>')
+        else:
+            images, links = [], []
+            for i, f in enumerate(fs, 1):
+                url, name = f"/t/{tid}/f/{i}", e(f["name"])
+                if f["kind"] == "image":
+                    images.append(f"<a href={url}><img src={url} alt='{name}' loading=lazy></a>")
+                else:
+                    links.append(f"<a class=filelink href={url}><i class=filetype>{icon('file')}</i>"
+                                 f"<span>{name}<small>{e(f['kind'].capitalize())} · "
+                                 f"{e(attachments.size_label(f.get('size')))}</small></span>{icon('open')}</a>")
+            files = (f"<div class=imgs>{''.join(images)}</div>" if images else "") + "".join(links)
+        side.append(f"<section class=card><h2>{icon('clip')}Attachments</h2>{files}</section>")
+
+    if detail is not None:
+        side.append(run_record(t, detail))
     if readonly:
-        where = (f"<a href='{e(elsewhere.rstrip('/'))}/t/{tid}'>{e(elsewhere.rstrip('/'))}/t/{tid}</a>"
-                 if elsewhere else "the Tailscale address")
-        side += (f"<h2>Changing this task</h2><p class=hint>This address only shows. To run the task "
-                 f"again with more instructions, ask for a guide, or change it, open {where}.</p>")
+        where = (f"<a href='{e(elsewhere.rstrip('/'))}/t/{tid}'>the main site</a>"
+                 if elsewhere else "the main site")
+        side.append(f"<p class=hint>Read-only access. Open {where} to change this task.</p>")
     elif status not in db.ACTIVE:
         ran = bool(result or t["last_error"] or t["feedback"])
         pending = bool(guide and guide["state"] == "pending")
-        again = "Add these instructions" if status == "queued" else "Resubmit with these instructions"
+        queued = status == "queued"
+        again = "Add these instructions" if queued else "Resubmit with these instructions"
         ask = ("<button class=quiet name=action value=guide formnovalidate>Guide / fix</button>"
                if ran and not pending else "")
-        help_ = ("Guide / fix has a frontier model read this run and write suggested instructions "
-                 "into the box. Nothing is sent to the queue until you resubmit."
-                 if ran else "A guide can be asked for once the task has run.")
-        side += (f"""<h2>Run it again with more instructions</h2><form method=post action=/tasks/{tid} class=card>
-{guide_block(guide)}<label for=extra>Added to the end of the prompt. An agent carries on in the same workspace.</label>
-<textarea id=extra name=extra rows=7 required placeholder="What should it do differently this time?">{e((guide or {}).get('instructions') or '')}</textarea>
+        help_ = ("Guide / fix uses a frontier model to suggest changes for you to review."
+                 if ran else "Guide / fix is available after the first run.")
+        side.append(f"""<details class=card{' open' if guide or status == 'failed' else ''}>
+<summary>{icon('note')}{'Add instructions' if queued else 'Revise and resubmit'}</summary>
+<form method=post action=/tasks/{tid} class=fields>
+{guide_block(guide)}<p class=mute>Instructions are added to the saved prompt. Agent tasks continue in the same workspace.</p>
+{text_field('extra','Additional instructions',(guide or {}).get('instructions'),placeholder='What should change?',rows=4,cap=10,required=True)}
 <div class=btns><button name=action value=resubmit>{again}</button>{ask}</div>
-<p class=help>{help_}</p></form>""")
-    if detail is not None:
-        side += run_record(t, detail)
+<p class=help>{help_}</p></form></details>""")
 
-    out = ""
     if result is not None:
-        if readonly:
-            switch = ""
-        else:
+        switch = ""
+        if not readonly:
             link = f"<a href=/t/{tid}>formatted</a>" if raw else f"<a href=/t/{tid}?raw=1>plain text</a>"
-            switch = f"<p class=mute>Show as {link}</p>"
-        shown = f"<pre>{e(result)}</pre>" if raw and not readonly else md.render(result)
-        out += (f"<h2>Result</h2><div class='card{'' if raw and not readonly else ' md'}'>{shown}</div>"
-                + switch)
+            switch = f"<p class=hint>Show as {link}</p>"
+        # The generated result file repeats the task header and prompt. Only shorten
+        # an exact match in formatted view. Plain text always shows the saved file.
+        prefix = f"# Task {tid}\n\n{t['prompt']}\n\n"
+        if t["criteria"]:
+            prefix += f"Done when: {t['criteria'].strip()}\n\n"
+        formatted = result.removeprefix(prefix) if result.startswith(prefix + "## ") else result
+        shown = f"<pre>{e(result)}</pre>" if raw and not readonly else md.render(formatted)
+        if status in ("queued", *db.ACTIVE):
+            main.append(f"<details class=card{' open' if raw else ''}>"
+                        f"<summary>{icon('history')}Previous attempt</summary>"
+                        f"<div class=md>{shown}</div>{switch}</details>")
+        else:
+            main.append(f"<section class=card><h2>{icon('result')}Result</h2>"
+                        f"<div class=md>{shown}</div>{switch}</section>")
     if shots and not readonly:
-        out += ("<h2>Images in the workspace</h2><div class=imgs>" + "".join(
+        main.append("<section class=card><h2>Images in the workspace</h2><div class=imgs>" + "".join(
             f"<a href=/t/{tid}/w/{e(quote(s))}><img src=/t/{tid}/w/{e(quote(s))} alt='{e(s)}' "
-            f"title='{e(s)}' loading=lazy></a>" for s in shots) + "</div>")
-    back = ("<p><a href=/>&larr; Dashboard</a></p>" if readonly else
-            "<p><a href=/>&larr; Queue</a> · <a href=/dashboard>Dashboard</a></p>")
-    body = (f"<div class=task>{head}<div class=tp><div class=tp-task><h2>Task</h2>{about}</div>"
-            f"<div class=tp-side>{side}</div><div class=tp-result>{out}</div></div>{back}</div>")
-    return page(f"Task {tid}", body, msg)
+            f"title='{e(s)}' loading=lazy></a>" for s in shots) + "</div></section>")
+    refresh = ""
+    if guide and guide["state"] == "pending":
+        refresh = " data-refresh=6"
+    elif status in db.ACTIVE or (status == "queued" and t["run_after"] and
+                                 local(t["run_after"]).timestamp() <= datetime.now().timestamp() + 60):
+        refresh = " data-refresh=30"
+    body = (f"<div class=task{refresh}>{head}<div class=tp><div class=stack>{''.join(main)}</div>"
+            f"<aside class=stack>{''.join(side)}</aside></div></div>")
+    return page(f"Task #{tid}", body, msg, section="Dashboard" if readonly else "Queue", readonly=readonly)

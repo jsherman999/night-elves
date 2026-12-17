@@ -15,7 +15,7 @@ RUNS = 80          # model calls listed
 TASKS = 30
 LOG_LINES = 300    # of each log, from its end
 LOGS = ("nightly", "due", "web")  # <name>.log beside the queue; launchd writes them
-SLOTS = 8          # series colours; the backends past these share the last
+SLOTS = 16         # chart and legend colours, repeated for larger deployments
 ITEMS = 40         # lines in a cost breakdown
 
 ROLE_TEXT = {
@@ -71,47 +71,64 @@ def about(cfg: dict, name: str, roles: list[str]) -> str:
 
 CSS = """
 :root{--s1:#2a78d6;--s2:#eb6834;--s3:#1baf7a;--s4:#eda100;--s5:#e87ba4;--s6:#008300;--s7:#6250d6;
---s8:#e34948;--grid:#e9e7e2}
+--s8:#e34948;--grid:var(--line);--s9:#1d9eac;--s10:#9c5ddb;--s11:#b9a536;--s12:#ac486e;
+--s13:#51a1f2;--s14:#93b943;--s15:#db8c69;--s16:#8275b1}
 @media (prefers-color-scheme:dark){:root{--s1:#3987e5;--s2:#d95926;--s3:#199e70;--s4:#c98500;
---s5:#d55181;--s6:#0ca30c;--s7:#9085e9;--s8:#e66767;--grid:#2c2c31}}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 14px}
-.tile .k{font-size:.75em;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
-.tile .v{font-size:1.5em;font-weight:650;line-height:1.25;overflow-wrap:anywhere}
-.tile .s{font-size:.8em;color:var(--mute)}
-.scroll{overflow-x:auto;padding:0}
-table.d{border-collapse:collapse;width:100%;font-size:.8em}
-table.d th,table.d td{padding:5px 8px;border-top:1px solid var(--line);text-align:left;
-vertical-align:top;white-space:nowrap}
-table.d .s2{display:block;font-size:.92em;color:var(--mute);white-space:normal}
+--s5:#d55181;--s6:#0ca30c;--s7:#9085e9;--s8:#e66767;--grid:var(--line)}}
+.tiles { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:14px }
+.tile { background:var(--card); border:1px solid var(--line); border-radius:var(--radius);
+  box-shadow:var(--shadow); padding:16px 18px; overflow-wrap:anywhere }
+.tile .k { font-size:13px; color:var(--mute); font-weight:550 }
+.tile .v { font-size:23px; font-weight:650; letter-spacing:-.02em; line-height:1.25; margin:5px 0 }
+.tile .s,.tile .more { font-size:13px; color:var(--mute) }
+table.d { border-collapse:separate; border-spacing:0; width:100%; font-size:13px }
+table.d th,table.d td { padding:11px 14px; border-top:1px solid var(--line); text-align:left;
+  vertical-align:top; white-space:nowrap }
+table.d td .s2 { display:block; font-size:13px; white-space:normal; margin-top:3px }
+table.d td .s2:not(.ok) { color:var(--mute) }
+table.d tr:hover td { background:var(--raised) }
+table.d .pill { font-size:12px }
+.card.scroll { max-height:min(38rem,68vh) }
+table.d tr:first-child th { position:sticky; top:0; background:var(--raised); color:var(--mute);
+  z-index:1; font-weight:600; border-top:0; box-shadow:0 1px 0 var(--line) }
+@media (max-width:1080px) {
+  .tiles { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  .tile:last-child { grid-column:span 2 }
+}
+@media (max-width:640px) {
+  .tiles { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+  .tile { padding:13px }
+  .tile .v { font-size:20px }
+  .tile:first-child { grid-column:1/-1 }
+  .tile:last-child { grid-column:auto }
+}
 .tile.click{cursor:pointer}.tile.click:hover,.tile.click:focus-visible{border-color:var(--accent);outline:0}
-.tile .more{font-size:.75em;color:var(--accent);margin-top:2px}
+.tile .more{color:var(--accent);margin-top:8px;font-weight:550}
 dialog{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:0;
 width:min(860px,94vw);max-height:86vh}dialog::backdrop{background:rgba(0,0,0,.5)}
 dialog>div{padding:16px 18px}dialog h3{margin:0 0 .3em;font-size:1.1em}
 dialog h4{margin:1em 0 .3em;font-size:.8em;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
 dialog p{font-size:.88em;margin:.3em 0 .6em}dialog ul{font-size:.88em;margin:.3em 0;padding-left:1.3em}
 dialog form{margin:.9em 0 0;text-align:right}dialog form button{width:auto;padding:6px 18px}
-table.d tr:first-child th{border-top:0;color:var(--mute);font-weight:600;font-size:.9em}
+
 table.d td.n,table.d th.n{text-align:right;font-variant-numeric:tabular-nums}
 table.d td.w{white-space:normal;min-width:12em;overflow-wrap:anywhere}
 .sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
 .legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:.82em;color:var(--mute);margin:.2em 0 .6em}
-.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px}
-.chart h3{font-size:.95em;margin:0 0 2px}.chart p{font-size:.8em;color:var(--mute);margin:0 0 6px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,325px),1fr));gap:16px}
+.chart h3{font-size:15px;margin:0 0 2px}.chart p{font-size:13px;color:var(--mute);margin:0 0 10px;min-height:3.1em}
 .chart svg{display:block;width:100%;height:auto}
-.chart text{font:11px -apple-system,system-ui,sans-serif;fill:var(--mute)}
+.chart text{font:14px -apple-system,system-ui,sans-serif;fill:var(--mute)}
 .chart .g{stroke:var(--grid);stroke-width:1}.chart .hit{fill:transparent}
 .chart .hit:hover{fill:var(--ink);fill-opacity:.06}
 #tip{position:fixed;z-index:9;pointer-events:none;background:var(--card);color:var(--ink);
 border:1px solid var(--line);border-radius:9px;padding:6px 10px;font-size:.8em;white-space:pre;
 box-shadow:0 4px 14px rgba(0,0,0,.18);display:none}
 .ok{color:var(--done)}.no{color:var(--bad)}.idle{color:var(--mute)}
-.logs summary{cursor:pointer;font-weight:600;padding:2px 0}
-.logs pre{max-height:26em;overflow:auto;background:var(--off-bg);border-radius:9px;padding:10px 12px;
-font-size:12px}.logs input{max-width:24em}
-.bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:.85em;color:var(--mute)}
-.bar a{font-weight:600}
+.logs summary{font-weight:600;padding:6px 0}
+.logs input{max-width:28em;margin-bottom:12px}
+.bar{display:flex;gap:6px 18px;align-items:center;flex-wrap:wrap}
+.services{margin-top:16px;padding:14px 18px}
 """
 
 JS = """
@@ -329,7 +346,7 @@ def task_calls(conn, tid: int) -> list:
                         "FROM spend WHERE task_id=? ORDER BY rowid", (tid,)).fetchall()
 
 def _slot(names: list[str], name: str) -> int:
-    return min(names.index(name), SLOTS - 1) + 1 if name in names else SLOTS
+    return names.index(name) % SLOTS + 1 if name in names else SLOTS
 
 def _nice(top: float) -> float:
     """A round number at or above top, for the axis."""
@@ -345,7 +362,7 @@ def chart(d: dict, key: str, title: str, sub: str, fmt, div: float = 1) -> str:
     """Stacked columns, one a day, a segment per backend. Each day is one hover target that
     lists its numbers; the tables below carry the same figures. div: what to divide the
     ledger's figure by for the axis (60 turns seconds into minutes)."""
-    W, H, L, R, T, B = 480, 200, 48, 6, 10, 24
+    W, H, L, R, T, B = 480, 216, 64, 13, 12, 28
     days, names = d["days"], d["names"]
     sums = [sum(c[key] for c in d["daily"][day].values()) / div for day in days]
     top = _nice(max(sums))
@@ -371,7 +388,7 @@ def chart(d: dict, key: str, title: str, sub: str, fmt, div: float = 1) -> str:
             out.append(f'<path class="s{_slot(names, n)}" fill="var(--s{_slot(names, n)})" d="M{x:.1f},{y + hh:.1f}'
                        f'V{y + r:.1f}Q{x:.1f},{y:.1f} {x + r:.1f},{y:.1f}H{x + bw - r:.1f}'
                        f'Q{x + bw:.1f},{y:.1f} {x + bw:.1f},{y + r:.1f}V{y + hh:.1f}Z" />')
-        if i % 2 == (len(days) - 1) % 2:
+        if (len(days) - 1 - i) % 3 == 0:
             out.append(f'<text x={x + bw / 2:.1f} y={H - 7} text-anchor=middle>{day:%b} {day.day}</text>')
         lines = [f"{day:%a %b} {day.day}"] + [f"{n}: {fmt(v)}" for n, v in reversed(parts)]
         lines.append(f"total: {fmt(sums[i])}" if len(parts) > 1 else "" if parts else "nothing ran")
@@ -449,7 +466,7 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
     calls = sum(t["calls"] for t in today.values())
     secs = sum(t["secs"] for t in today.values())
     sub_today = sum(t["est"] - t["usd"] for t in today.values())
-    more = "<div class=more>What added to this ›</div>"
+    more = "<div class=more>View breakdown ›</div>"
     tiles = [
         ("Now", doing, ""),
         ("Queue", f"<div class=v>{c.get('queued', 0)} waiting</div><div class=s>today: "
@@ -458,18 +475,17 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
         ("API credit", f"<div class=v>{e(_money(st.spent))}</div><div class=s>of ${st.credit:,.0f} this "
                        f"cycle · {st.days_left} days left<br>today {e(_money(st.tonight_spent))} of "
                        f"{e(_money(st.tonight_allowance))} · {e(st.mode)}</div>{more}", "dlg-api"),
-        ("Subscription work today", f"<div class=v>{e(_money(sub_today))}</div>"
+        ("Subscription usage", f"<div class=v>{e(_money(sub_today))}</div>"
                                     f"<div class=s>at API prices; not billed</div>{more}", "dlg-sub"),
     ]
     def tile(k, v, dlg):
         click = f" click' data-open={dlg} role=button tabindex=0 aria-haspopup=dialog" if dlg else "'"
         return f"<div class='tile{click}><div class=k>{e(k)}</div>{v}</div>"
-    body = ["<div class=bar><h1 style='margin:0;flex:1'>night-elves dashboard</h1>",
-            f"<span>as of {now:%a %b} {now.day}, {now:%H:%M:%S}</span>",
-            "<span>LAN · Full control</span>" if links and not sign_out else "",
-            "<a href=/workflow>Explain workflow?</a>",
-            "<a href=/>Queue</a><a href=/#new-task>New task</a>" if links else "", "</div>",
-            "<div class=tiles style='margin-top:12px'>" + "".join(tile(*t) for t in tiles) + "</div>"]
+    access = ('<span class=access>LAN · Full control</span>' if links and not sign_out
+              else '<span>Read only</span>' if not links else '')
+    body = ['<div class=heading><h1>Dashboard</h1><div class=bar>', access,
+            f"<span>Updated {now:%a %b} {now.day}, {now:%H:%M:%S}</span></div></div>",
+            "<div class=tiles>" + "".join(tile(*t) for t in tiles) + "</div>"]
     dialogs = [
         _dialog("dlg-api", f"API credit used this cycle: {_money(st.spent)}", _items(
             d["items"]["api"], task_ref, "Nothing has been billed to the API credit this cycle.",
@@ -483,7 +499,7 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
     ]
 
     if d["services"]:
-        body.append("<p class=bar style='margin:.8em 0 0'>" + "".join(
+        body.append("<p class='bar card services'>" + "".join(
             f"<span><b class={'ok' if ok else 'no'}>{'✓ up' if ok else '✗ down'}</b> "
             f"{e(n)} <span class=idle>({e(what)})</span></span>" for n, what, ok in d["services"]) + "</p>")
 
@@ -495,7 +511,7 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
                         lambda v: f"{v:,.0f}m" if v >= 10 or v == int(v) else f"{v:.1f}m", 60)
                 + chart(d, "est", "Cost per day", "US dollars at API prices, by backend "
                         "(subscription and local runs are not billed)", _money)
-                + chart(d, "calls", "Model calls per day", "calls, by backend", lambda v: f"{v:,.0f}")
+                + chart(d, "calls", "Model calls per day", "calls, by backend", lambda v: f"{v:,.0f}" if v == int(v) else f"{v:,.1f}")
                 + "</div>")
 
     rows = []
@@ -599,16 +615,10 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
                     "Sign out</button></form>")
     body.append("".join(dialogs))
     body.append(f"<div id=tip role=tooltip></div><style>{CSS}</style><script>{JS}</script>")
-    return pages.page("Elves dashboard", "".join(body), msg)
+    return pages.page("Dashboard", "".join(body), msg, section="Dashboard", readonly=not links)
 
 def login(error: str | None = None) -> str:
-    err = f'<p class=err>{e(error)}</p>' if error else ""
-    return pages.page("Elves dashboard", f"""<h1>night-elves dashboard</h1>{err}
-<form method=post action=/login class=card>
-<label for=token>View token (ELVES_VIEW_TOKEN on the Studio)</label>
-<input id=token name=token type=password autocomplete=current-password required autofocus>
-<button>Sign in</button></form>
-<p class=mute>The view token gives read-only access. Use the main site to manage tasks.</p>""")
+    return pages.sign_in(error, view=True)
 
 def to_json(d: dict) -> str:
     """The figures behind the page, for scripts."""

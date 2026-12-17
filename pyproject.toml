@@ -17,4 +17,4 @@ elf = "elves.cli:main"
 packages = ["elves"]
 
 [tool.setuptools.package-data]
-elves = ["icon.png", "pdfpages.swift"]
+elves = ["icon.png", "pdfpages.swift", "ui.css", "ui.js"]

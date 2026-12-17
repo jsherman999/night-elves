@@ -199,11 +199,13 @@ The main site binds to loopback. Reach it through Tailscale or a tunnel.
 For access from home, see [LAN dashboard and queue](#lan-dashboard-and-queue).
 `launchd/com.nightelves.web.plist` keeps both listeners running.
 
-**In a browser** (bookmark it, or Share > Add to Home Screen on an iPhone),
-`/` asks once for the token, then shows a form to queue a task and the queue
-itself: what's running, what's waiting (and when), and recent results. Tap a
-task to read its result, edit its prompt, tier, priority or time, run it now,
-cancel it, or put it back in the queue. Results are shown formatted from their
+**In a browser**, open **Queue** to see running, waiting and recent jobs.
+On a phone, select **New task** to open the submission form. The **Dashboard**
+tab shows costs, model calls and logs. **Workflow** explains how a task gets
+routed. The interface follows the device's light or dark appearance.
+
+Select a task number to read its result, edit the prompt or settings, run it
+now, cancel it or put it back in the queue. Results are shown formatted from their
 Markdown (headings, lists, tables, code, links), with a link to the plain text.
 The renderer is in `elves/md.py`: it escapes all source text, shows raw HTML as
 text, and only links http(s), mailto and same-site paths. The sign-in is a cookie derived from
@@ -228,7 +230,7 @@ A change to a task a run has already started returns 409.
 
 ### Dashboard
 
-`/dashboard` on the web intake (there is a link under the queue) is one page
+`/dashboard` on the web intake is one page
 for what the elves are doing and what it costs:
 
 - **Now:** the task being worked on and for how long, the queue, today's model
@@ -251,7 +253,7 @@ Three things open a breakdown when clicked:
 
 - **API credit** lists what was charged this cycle: one line per task and kind
   of call, biggest first.
-- **Subscription work today** lists the same for today's runs that were not
+- **Subscription usage** lists the same for today's runs that were not
   charged.
 - **A backend's name** says what that backend is, how it is paid for and which
   roles it fills, with its totals, what kinds of calls it made in the last 14
@@ -324,17 +326,21 @@ listener. Restart after each change.
 
 ### A task's page, resubmitting, and Guide / fix
 
-`/t/<id>` shows a task's run in full: each model call (backend, kind, tokens,
-time, cost), the feedback on its last attempt (a reviewer's, or its failed
-check's), the lines of the logs that name it, the manager's plan if there is
-one, and the result.
+`/t/<id>` separates **Task details**, **Run settings**, **Attachments** and
+the **Run record**. The prompt and completion criteria expand as you type.
+Use **Show all** to read a long field without scrolling inside it. **Discard**
+resets unsaved changes. Save edits before selecting **Run now**.
 
-**Run it again with more instructions** takes text and adds it to the end of
-the prompt under a dated "More instructions" heading, then puts the task back
-in the queue with fresh attempts (a task still waiting just gets the text). An
-agent task keeps its workspace and its session, so it carries on from its
-earlier work rather than starting over. It runs with the nightly run; **Run
-now** starts it within a minute.
+While a task runs or approaches its scheduled time, the page refreshes every
+30 seconds when visible and near the top. Editing pauses refresh. During a
+retry, **Previous attempt** contains the earlier result and **Read feedback**
+opens the review notes. The run record lists model calls, timing, tokens,
+costs, any plan and relevant log lines.
+
+**Add instructions** appends a dated note to a queued task. For a finished
+task, open **Revise and resubmit** to append instructions and queue a new
+attempt. An agent keeps its workspace and session. The task runs at the next
+nightly run unless you select **Run now**.
 
 **Guide / fix** asks a frontier model to work out those instructions. It is
 given the task, its outcome, errors, feedback, model calls, log lines and the

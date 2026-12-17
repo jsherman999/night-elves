@@ -36,9 +36,13 @@ height:auto;margin:0 auto;color:var(--ink)}
 .wf .sw{display:inline-block;width:14px;height:14px;border-radius:4px;border:1.5px solid;margin-right:6px;
 vertical-align:-3px}
 .wf table{border-collapse:collapse;width:100%;font-size:.86em}
-.wf th,.wf td{padding:6px 10px;border-top:1px solid var(--line);text-align:left;vertical-align:top}
-.wf tr:first-child th{border-top:0;color:var(--mute);font-weight:600}
-.wf p.lead{max-width:62em}
+.wf th,.wf td{padding:11px 14px;border-top:1px solid var(--line);text-align:left;vertical-align:top}
+.wf tr:first-child th{background:var(--raised);border-top:0;color:var(--mute);font-weight:600}
+@media (max-width:835px) {
+  .wf figure:before { content:"↔ Scroll sideways to view the full diagram"; display:block;
+    color:var(--mute); font-size:13px; margin-bottom:6px }
+}
+.wf p.lead{max-width:62em;margin:12px 0 18px;color:var(--mute)}
 """
 
 class Fig:
@@ -361,9 +365,7 @@ def render(cfg: dict, links: bool = True) -> str:
     """The page. links: the full site (the view-only listener has no queue to go back to)."""
     lim = cfg["limits"]
     s = Setup(cfg)
-    body = ["<div class=wf><div class=top style='margin-bottom:.4em'>",
-            ("<a href=/>&larr; Queue</a> · <a href=/dashboard>Dashboard</a>" if links
-             else "<a href=/>&larr; Dashboard</a>"), "</div>",
+    body = ["<div class=wf>",
             "<h1>How a task is worked</h1>",
             "<p class=lead>What night-elves decides at each step, which model does the work, and "
             "what happens when a step fails. The boxes name the backends this Mac is set up to "
@@ -372,12 +374,12 @@ def render(cfg: dict, links: bool = True) -> str:
                 f"<span><i class=sw style='background:{KINDS[k][0]};border-color:{KINDS[k][1]}'></i>"
                 f"{e(text)}</span>" for k, text in LEGEND) + "</div>"]
     for fig, heading, caption in figures(cfg):
-        body.append(f"<h2>{e(heading)}</h2><figure><div class='card fig'>{fig.svg()}</div>"
+        body.append(f"<h2>{e(heading)}</h2><figure><div class='card fig' tabindex=0>{fig.svg()}</div>"
                     f"<figcaption>{e(caption)}</figcaption></figure>")
     rows = "".join(
         f"<tr><td><b>{e(what)}</b></td><td>{e(then.format(after=lim['escalate_after'], most=lim['max_attempts'], outs=lim['max_timeouts']))}</td></tr>"
         for what, then in FAILURES)
-    body.append("<h2>When something goes wrong</h2><div class='card scroll'><table><tr><th>What happens"
+    body.append("<h2>When something goes wrong</h2><div class='card scroll' tabindex=0><table><tr><th>What happens"
                 f"<th>What night-elves does</tr>{rows}</table></div>")
     paid = {"local": "free", "plan": "flat-rate plan, not billed per call", "api": "billed per token"}
     used = []
@@ -386,12 +388,12 @@ def render(cfg: dict, links: bool = True) -> str:
         if n:
             used.append(f"<tr><td><b>{e(role)}</b></td><td>{e(text)}</td><td>{e(s.tag(n))}</td>"
                         f"<td>{e(paid[s.kind(n)])}</td><td>{e(s.hours(n))}</td></tr>")
-    body.append("<h2>Who does what on this Mac</h2><div class='card scroll'><table><tr><th>Role<th>Its job"
+    body.append("<h2>Who does what on this Mac</h2><div class='card scroll' tabindex=0><table><tr><th>Role<th>Its job"
                 f"<th>Backend (model)<th>Paid by<th>Held back by</tr>{''.join(used)}</table></div>"
                 "<p class=hint>Roles are set under [roles] in config.toml; a role left empty is not "
                 "listed.</p>")
     body.append(f"</div><style>{CSS}</style>")
-    return pages.page("How a task is worked", "".join(body))
+    return pages.page("Workflow", "".join(body), section="Workflow", readonly=not links)
 
 def dash_roles() -> dict:
     from .dash import ROLE_TEXT  # dash imports pages too; this keeps the import order simple

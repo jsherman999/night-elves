@@ -1006,7 +1006,10 @@ class MiscTests(Base):
                           {**form, **me})
         self.assertEqual((code, h["Location"]), (303, "/?m=Queued%20%234"))
         self.assertEqual((db.get(conn, 4)["tier"], db.get(conn, 4)["criteria"]), ("agent", "it runs"))
-        self.assertIn("<b>Done when:</b> it runs", call("/t/4", headers=me)[1])
+        editor = call("/t/4", headers=me)[1]
+        self.assertIn("name=criteria", editor)
+        self.assertIn(">it runs</textarea>", editor)
+        self.assertEqual(editor.count("it runs"), 1)
         # images the agent saved in its workspace show on the task's page, and nothing else does
         work = os.path.join(self.cfg["paths"]["work"], "4")
         for rel in ("shots/sign in.png", ".cache/hidden.png", "node_modules/x.png"):
@@ -1218,7 +1221,7 @@ class DashboardTests(Base):
         self.assertIn("It never handled --low.", page)
         self.assertIn(">Add --low to inv.py, then test it.</textarea>", page)
         guide.write(self.cfg, tid, state="pending", backend="claude_cli", started=time.time())
-        self.assertIn("setTimeout", pages.task(t, None, detail=detail, guide=guide.read(self.cfg, tid)))
+        self.assertIn("data-refresh=6", pages.task(t, None, detail=detail, guide=guide.read(self.cfg, tid)))
         self.assertIn("already being written", guide.start(self.cfg, self.conn, t, "x", {}, thread=False))
         # By default Claude on the subscription writes it, whatever its hours; the API only
         # while tonight's allowance lasts.
@@ -1242,6 +1245,27 @@ class DashboardTests(Base):
         self.assertIn("Add these instructions", pages.task(t, None, detail=detail))
         with self.assertRaises(ValueError):  # not while a run is working on it
             web.act(self.cfg, self.conn, self.busy, {"action": "resubmit", "extra": "x"})
+
+    def test_task_distinguishes_older_results_during_retries(self):
+        tid = self.busy
+        db.update(self.conn, tid, prompt="Check this example", criteria="All tests pass",
+                  feedback="FAIL\n\n- Check the <script> tag",
+                  last_error="not accepted: rejected by the reviewer (codex):")
+        result = (f"# Task {tid}\n\nCheck this example\n\nDone when: All tests pass\n\n"
+                  "## Result (inkling_trial, not accepted)\n\nFirst draft")
+        t = db.get(self.conn, tid)
+        page = pages.task(t, result, detail={})
+        for part in ("data-refresh=30", "Previous attempt", "A retry is in progress",
+                     "href=#feedback", "&lt;script&gt;", "First draft"):
+            self.assertIn(part, page)
+        self.assertEqual(page.count("Check this example"), 1)
+        self.assertNotIn("Check the <script>", page)
+        self.assertIn(html.escape(result), pages.task(t, result, raw=True))
+        self.assertIn("Check this example", pages.task(t, result.replace("example", "earlier example")))
+        db.update(self.conn, tid, status="done", last_error=None, feedback=None)
+        done = pages.task(db.get(self.conn, tid), result, detail={})
+        self.assertNotIn("data-refresh=30", done)
+        self.assertNotIn("Previous attempt", done)
 
     def test_direct_dashboard_reads_require_the_configured_lan_and_host(self):
         from email.message import Message
@@ -1403,7 +1427,7 @@ class DashboardTests(Base):
             code, page, _ = lan("/dashboard", headers={"Cookie": seen})
             self.assertEqual(code, 200)
             self.assertIn("Sign out", page)
-            self.assertIn("night-elves dashboard", page)
+            self.assertIn("<h1>Dashboard</h1>", page)
             # A task's page is there to read, with nothing to press; not without signing in.
             self.assertIn(f"href=/t/{self.done}>", page)
             code, one, _ = lan(f"/t/{self.done}", headers={"Cookie": seen})
@@ -1429,14 +1453,15 @@ class DashboardTests(Base):
             self.assertEqual((code, db.get(self.conn, self.done)["status"]), (303, "queued"))
             self.assertIn("shorter please", db.get(self.conn, self.done)["prompt"])
             # Explain workflow: linked from the dashboard and the queue, served to both.
-            self.assertIn("href=/workflow>Explain workflow?", page)
-            self.assertIn("href=/workflow>Explain workflow?", main("/", headers={"Cookie": cookie})[1])
+            self.assertIn("href=/workflow>Workflow", page)
+            self.assertIn("href=/workflow>Workflow", main("/", headers={"Cookie": cookie})[1])
             self.assertEqual(main("/workflow")[0], 303)
             self.assertIn("<svg", main("/workflow", headers={"Cookie": cookie})[1])
             self.assertIn("View token", lan("/workflow")[1])
             flow = lan("/workflow", headers={"Cookie": seen})[1]
             self.assertIn("How a task is worked", flow)
-            self.assertNotIn("href=/dashboard", flow)
+            self.assertIn("href=/dashboard>Dashboard", flow)
+            self.assertNotIn("href=/>Queue", flow)
             self.cfg["web"]["view_tasks"] = False
             off = start(web.make_view_handler(self.cfg, "view-token-1234"))
             self.assertEqual(off(f"/t/{self.done}", headers={"Cookie": seen})[0], 404)
