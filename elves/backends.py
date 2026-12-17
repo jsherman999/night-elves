@@ -1,6 +1,6 @@
 """Model backends. Each one takes a prompt and returns a Result."""
 from __future__ import annotations
-import base64, json, os, signal, subprocess, urllib.request
+import base64, json, os, signal, subprocess, time, urllib.request
 from dataclasses import dataclass
 
 class BackendError(RuntimeError):
@@ -84,6 +84,9 @@ class OpenAICompat:
         except (KeyError, IndexError, TypeError, AttributeError) as e:
             raise BackendError(f"{self.name}: unexpected response {str(d)[:300]}") from e
         u = d.get("usage") or {}
+        if d["choices"][0].get("finish_reason") == "length":
+            raise SpentError(f"{self.name}: reply truncated at the token limit",
+                             Result(text, u.get("prompt_tokens", 0), u.get("completion_tokens", 0)))
         return Result(text, u.get("prompt_tokens", 0), u.get("completion_tokens", 0), 0.0)
 
 class AnthropicAPI:
@@ -180,6 +183,35 @@ class AnthropicAPI:
             raise SpentError(f"{self.name}: {why}", Result("", tin, tout, usd))
         return Result(text, tin, tout, usd)
 
+def _workspace(cwd):
+    """Ignore agent session logs, caches and build churn when looking for progress."""
+    files = {}
+    for root, dirs, names in os.walk(cwd):
+        dirs[:] = [d for d in dirs if d not in {
+            ".git", ".cache", ".venv", ".claude", ".opencode", ".build", "__pycache__",
+            "venv", "node_modules", "target"} and not d.endswith(".gitdir")]
+        for name in names:
+            path = os.path.join(root, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue  # temporary file already gone
+            files[path] = (st.st_mtime_ns, st.st_size)
+    return files
+
+def _commands(data):
+    """Count a completed shell command once. Repeating the same tool loop isn't progress."""
+    for line in (data or b"").splitlines():
+        try:
+            part = json.loads(line)["part"]
+            state = part["state"]
+            if part["tool"] in ("bash", "shell") and state["status"] == "completed":
+                cmd = state["input"]["command"]
+                if isinstance(cmd, str) and cmd.strip():
+                    yield cmd.strip()
+        except (ValueError, KeyError, TypeError):
+            continue
+
 class Command:
     """A CLI that takes a prompt and prints an answer: `claude -p`, `codex exec`, `hermes`.
     Put "{prompt}" in argv to pass the prompt as an argument; otherwise it goes on stdin.
@@ -190,22 +222,53 @@ class Command:
     It runs in its own process group, so a timeout also kills anything it started."""
     def __init__(self, name, c):
         self.name, self.c = name, c
-    def run(self, prompt, system=None, cwd=None, args=()) -> Result:
+    def run(self, prompt, system=None, cwd=None, args=(), deadline=None) -> Result:
         """args: extra arguments put after argv, such as a session id."""
         full = f"{system}\n\n{prompt}" if system else prompt
         argv = [os.path.expanduser(a) if a.startswith("~/") else a for a in self.c["argv"]]
         as_arg = any("{prompt}" in a for a in argv)
         argv = [a.replace("{prompt}", full) for a in argv] + list(args)
         env = environ(self.c, cwd)
+        limit = self.c.get("timeout", 1800)
+        stall = self.c.get("stall_timeout", 0) if cwd else 0
+        snapshot = _workspace(cwd) if stall else None
+        seen = set()
+        started = last = time.monotonic()
+        if deadline is not None:
+            limit = min(limit, deadline - started)
+            if limit <= 0:
+                raise TimedOut(f"{self.name}: nightly deadline reached", Result(""))
         try:
             p = subprocess.Popen(argv, stdin=subprocess.DEVNULL if as_arg else subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                  env=env, cwd=cwd, start_new_session=True)
         except OSError as e:
             raise BackendError(f"{self.name}: {e}") from e
-        limit = self.c.get("timeout", 1800)
+        reason = f"timed out after {limit:g} s"
+        pending = None if as_arg else full
         try:
-            out, err = p.communicate(None if as_arg else full, timeout=limit)
+            while True:
+                now = time.monotonic()
+                wait = started + limit - now
+                if stall:
+                    wait = min(wait, 30, stall / 4, last + stall - now)
+                try:
+                    out, err = p.communicate(pending, timeout=max(0.001, wait))
+                    break
+                except subprocess.TimeoutExpired as partial:
+                    pending = None  # communicate retains unconsumed input across polls
+                    now = time.monotonic()
+                    if not stall or now >= started + limit:
+                        raise
+                    current = _workspace(cwd)
+                    commands = set(_commands(partial.stdout))
+                    if current != snapshot or commands - seen:
+                        last = now
+                        snapshot = current
+                        seen.update(commands)
+                    if now - last >= stall:
+                        reason = f"stalled for {stall:g} s without file changes or new commands"
+                        raise
         except subprocess.TimeoutExpired as e:
             out = e.stdout or ""
             for sig in (signal.SIGTERM, signal.SIGKILL):  # TERM first lets claude stop its tools
@@ -219,7 +282,7 @@ class Command:
                     continue
             if isinstance(out, bytes):
                 out = out.decode(errors="replace")
-            raise TimedOut(f"{self.name}: timed out after {limit:g} s",
+            raise TimedOut(f"{self.name}: {reason}",
                            parse_output(self.c.get("output", "text"), out)) from e
         try:  # a server an agent forgot to stop would hold its port when the check runs
             os.killpg(p.pid, signal.SIGKILL)
@@ -270,7 +333,7 @@ def parse_output(kind: str, out: str) -> Result:
         return Result(str(d.get("result") or "").strip(), tin, u.get("output_tokens", 0), 0.0,
                       float(d.get("total_cost_usd") or 0.0))
     if kind == "opencode-json":
-        texts, tin, tout, cost, other = [], 0, 0, 0.0, []
+        texts, tin, tout, cost, other, error = [], 0, 0, 0.0, [], ""
         for line in out.splitlines():
             try:
                 ev = json.loads(line)
@@ -288,8 +351,9 @@ def parse_output(kind: str, out: str) -> Result:
                 tout += t.get("output", 0) + t.get("reasoning", 0)
                 cost += float(part.get("cost") or 0.0)
             elif ev.get("type") == "error":
-                texts.append(f"Error: {json.dumps(ev.get('error') or ev)[:500]}")
-        return Result("\n\n".join(texts + other).strip(), tin, tout, 0.0, cost)
+                error = f"Error: {json.dumps(ev.get('error') or ev)[:500]}"
+                texts.append(error)
+        return Result("\n\n".join(texts + other).strip(), tin, tout, 0.0, cost, error)
     if kind == "cmd-json":
         final, said, errors, tin, tout, other = "", [], [], 0, 0, []
         for line in out.splitlines():

@@ -46,6 +46,9 @@ def main(argv=None) -> int:
     e.add_argument("--prompt", help="new prompt ('-' reads it from stdin)")
     e.add_argument("-p", "--priority", type=int)
     e.add_argument("-t", "--tier", choices=db.TIERS)
+    for parser in (a, e):
+        parser.add_argument("--push-to", metavar="OWNER/REPO@BRANCH",
+                            help="authorize one GitHub push for this agent task ('' clears it)")
     e.add_argument("--done-when", "--criteria", dest="criteria", metavar="TEXT",
                    help="what the result must satisfy ('' clears it)")
     w = e.add_mutually_exclusive_group()
@@ -75,7 +78,7 @@ def main(argv=None) -> int:
         try:
             after = db.iso(when.parse_at(args.at, now)) if args.at else None
             kw = dict(source=args.source, priority=args.priority, tier=args.tier, run_after=after,
-                      criteria=args.criteria)
+                      criteria=args.criteria, push_target=args.push_to)
             refs = attachments.parse_refs(args.refs)
             with attachments.Staged(cfg) as staged:
                 for f in args.files:
@@ -124,7 +127,8 @@ def main(argv=None) -> int:
                     print(f"cancelled #{tid}")
             else:
                 fields = {k: v for k, v in (("priority", args.priority), ("tier", args.tier),
-                                            ("criteria", args.criteria)) if v is not None}
+                                            ("criteria", args.criteria),
+                                            ("push_target", args.push_to)) if v is not None}
                 if args.prompt is not None:
                     fields["prompt"] = sys.stdin.read() if args.prompt == "-" else args.prompt
                 if args.at:
@@ -155,7 +159,7 @@ def main(argv=None) -> int:
             for t in reversed(db.list_tasks(conn, "queued")):
                 wait = (f"waits until {when.label(t['run_after'])}"
                         if t["run_after"] and t["run_after"] > db.iso(now) else None)
-                print(f"#{t['id']}: {wait or policy.route(t, cfg, st, night.ok) or 'skip tonight'}")
+                print(f"#{t['id']}: {wait or night.route(t) or 'skip tonight'}")
             return 0
         import fcntl
         lock = open(cfg["paths"]["db"] + ".lock", "w")

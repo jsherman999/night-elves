@@ -9,8 +9,9 @@ import os, re, signal, subprocess, tempfile
 from pathlib import Path
 
 SANDBOX = "/usr/bin/sandbox-exec"
-STATUS_RE = re.compile(r"^[\W_]*STATUS[\W_]*:[\W_]*(DONE|INCOMPLETE)\b", re.I | re.M)
-CHECK_RE = re.compile(r"^[\s>*_#-]*CHECK[*_]*\s*:[*_]*\s*(.*?)\s*$", re.I | re.M)
+STATUS_RE = re.compile(r"^[ \t>*_#-]*STATUS[*_]*[ \t]*:[ \t*_]*(DONE|INCOMPLETE)[ \t*_.]*$", re.I | re.M)
+CHECK_RE = re.compile(r"^[ \t>*_#-]*CHECK[*_]*[ \t]*:[*_]*[ \t]*(.*)$", re.I | re.M)
+NOOP = re.compile(r"(?:(?:/usr)?/bin/)?(?:true|:|exit(?:\s+0)?|echo(?:\s+.*)?|printf(?:\s+.*)?)\s*;?\s*", re.I)
 NO_CHECK = {"", "none", "n/a", "na", "-"}
 DENY_EXEC = ("/usr/bin/sudo", "/usr/bin/su", "/usr/bin/login", "/usr/bin/osascript",
              "/usr/bin/security", "/bin/launchctl", "/usr/bin/ssh", "/usr/bin/scp", "/usr/bin/sftp")
@@ -23,8 +24,8 @@ def contract(answer: str) -> tuple[str | None, str | None]:
     (missing); check is the command, "" for `CHECK: none`, or None (missing)."""
     tail = "\n".join(answer.strip().splitlines()[-40:])
     statuses, checks = STATUS_RE.findall(tail), CHECK_RE.findall(tail)
-    status = statuses[-1].upper() if statuses else None
-    if not checks:
+    status = statuses[0].upper() if len(statuses) == 1 else None
+    if len(checks) != 1:
         return status, None
     c = checks[-1].strip()
     if len(c) >= 2 and c[0] == c[-1] == "`":

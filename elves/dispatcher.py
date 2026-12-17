@@ -43,7 +43,8 @@ CONTRACT = ("End your reply with these two lines:\n"
             "accepts the work only if it exits 0. Make it prove the task is done: run the tests, or "
             "a script that checks what you produced. Put anything longer than one line in a script "
             "(check.sh) and run that. It must not install anything, and it must start and stop any "
-            "server it needs. Write CHECK: none only when no command could test the result.")
+            "server it needs. A check is mandatory. If you cannot test the result, "
+            "report STATUS: INCOMPLETE and explain why.")
 # The manager's instructions: a stronger model, run in the local agent's workspace with read-only
 # tools, that plans the work, reads it before it is accepted, and gets a stopped run going again.
 MANAGER = ("The current directory is the agent's workspace. You can read every file in it and "
@@ -96,6 +97,11 @@ CLASSIFY_SYS = (
     "does this GitHub repo do' WEB; 'explain how TCP works' ANSWER.")
 NEEDS = re.compile(r"\b(AGENT|TOOLS?|WEB|SEARCH|ANSWER)\b")
 NEEDS_MAP = {"TOOL": "agent", "TOOLS": "agent", "SEARCH": "web"}
+CODE_TASK = re.compile(
+    r"\b(?:code|coding|codebase|script|program|package|app|software|command.line|cli|api|"
+    r"repository|repo|github|bug|debug|unit tests?|test suite|refactor|python\d*|javascript|"
+    r"typescript|rust|swift|website|web app|html|css|sql)\b|"
+    r"\.(?:py|js|ts|jsx|tsx|sh|go|rs|java|swift|cpp|rb|c|h)\b", re.I)
 CONTINUE = ("This continues your earlier work on the task below, in the same workspace; your "
             "files from before are still there.")
 NOT_ACCEPTED = "not accepted: "  # starts last_error when feedback holds the reason
@@ -133,17 +139,22 @@ def outage(kind: str, e: BackendError) -> bool:
     return not (kind == "command" and isinstance(e, SpentError)
                 and (e.result.tokens_in or e.result.tokens_out))
 
-VERDICT_LINE = re.compile(r"^[\W_]*(?:verdict|result|review)?[\W_]*(PASS|FAIL)", re.I)
-VERDICT_WORD = re.compile(r"\b(PASS|FAIL)(?:ED|ES|S)?\b", re.I)
+VERDICT_LINE = re.compile(r"[#> *_\x60]*(?:(?:verdict|result|review)[ *_]*:[ *_]*)?"
+                          r"(PASS|FAIL)[ *_\x60.]*", re.I)
 DONE_WHEN = re.compile(r"^[#*_\s]*done when[*_\s]*:?[*_]*[ \t]*", re.I | re.M)
 
+def verdict(review: str) -> str | None:
+    """Only an explicit, unambiguous first-line verdict can release work."""
+    lines = review.strip().splitlines()
+    if lines and re.match(r"^[#> *_\x60]*(?:verdict\W+)?FAIL\b", lines[0], re.I):
+        return "FAIL"
+    first = lines and VERDICT_LINE.fullmatch(lines[0].strip())
+    if not first or any(VERDICT_LINE.fullmatch(line.strip()) for line in lines[1:]):
+        return None
+    return first[1].upper()
+
 def passed(review: str) -> bool:
-    """The reviewer's verdict: PASS or FAIL on the first line, even dressed up as **FAIL** or
-    "Verdict: FAIL"; failing that, the first PASS or FAIL in the reply. No verdict at all
-    counts as a pass, so a reviewer that ignores the format can't fail good work."""
-    first = next((ln for ln in review.splitlines() if ln.strip()), "")
-    m = VERDICT_LINE.match(first) or VERDICT_WORD.search(review)
-    return not (m and m.group(1).upper() == "FAIL")
+    return verdict(review) == "PASS"
 
 def plan_criteria(plan: str) -> str:
     """The 'Done when:' section a planner wrote, if it wrote one."""
@@ -155,6 +166,7 @@ class Night:
         self.cfg, self.conn, self.backends, self.log = cfg, conn, backends, log
         self.now = now_fn or (lambda: datetime.now().astimezone())
         self.run_start = db.iso(self.now())
+        self.deadline = None
         # Nightly caps count from local midnight, so the scheduled-task runs during the day
         # share one allowance instead of each starting a fresh one.
         self.period_start = db.iso(self.now().replace(hour=0, minute=0, second=0, microsecond=0))
@@ -174,6 +186,8 @@ class Night:
 
     def call(self, name, task_id, role, prompt, system, cwd=None, files=(), args=()):
         kw = {k: v for k, v in (("cwd", cwd), ("files", files), ("args", args)) if v}
+        if cwd and role == "execute" and isinstance(self.backends[name], backends.Command):
+            kw["deadline"] = self.deadline
         cap = self.cfg["budget"].get("max_usd_per_task") or 0
         if cap and self.cfg["backends"].get(name, {}).get("type") == "anthropic_api":
             used = db.task_usd(self.conn, task_id)
@@ -191,6 +205,8 @@ class Night:
         except BackendError as e:
             if isinstance(e, SpentError):  # failed, but the tokens were used (and billed)
                 spent(e.result)
+            elif role == "execute" and self.cfg["backends"][name].get("trial_tasks"):
+                spent(backends.Result(""))  # failed starts also consume a trial slot
             if outage(self.cfg["backends"].get(name, {}).get("type"), e):
                 self.errors[name] = self.errors.get(name, 0) + 1
                 if self.errors[name] >= DOWN_AFTER:
@@ -209,13 +225,19 @@ class Night:
         if task["tier"] != "auto" or task["needs"]:
             return task
         name = self.cfg["roles"].get("classifier") or self.cfg["roles"]["local"]
-        if name == "off" or not self.ok(name):
+        if name == "off":
             return task
-        try:
-            reply = self.call(name, task["id"], "classify", f"Task:\n{task['prompt']}",
-                              CLASSIFY_SYS)
-        except BackendError as e:
-            self.log(f"  #{task['id']}: couldn't size it up ({e}); treating it as an answer")
+        for candidate in dict.fromkeys((name, self.cfg["roles"]["local"])):
+            if not self.ok(candidate):
+                continue
+            try:
+                reply = self.call(candidate, task["id"], "classify", f"Task:\n{task['prompt']}",
+                                  CLASSIFY_SYS)
+                if NEEDS.search(reply.upper()):
+                    break
+            except BackendError as e:
+                self.log(f"  #{task['id']}: classifier {candidate} failed ({e})")
+        else:
             return task
         m = NEEDS.search(reply.upper())
         needs = NEEDS_MAP.get(m.group(1), m.group(1).lower()) if m else "answer"
@@ -226,15 +248,37 @@ class Night:
         self.log(f"  #{task['id']} needs: {needs}")
         return db.get(self.conn, task["id"])
 
+    def _trial(self, task, role):
+        name = self.cfg["roles"].get(role)
+        if (not name or task["attempts"] or task["timeouts"] or not self.ok(name)):
+            return None
+        limit = self.cfg["backends"][name]["trial_tasks"]
+        return name if db.trial_available(self.conn, name, limit, task["id"]) else None
+
+    def route(self, task):
+        if task["pending_review"]:
+            # Don't spend another coding turn or escalate when only the review was unavailable.
+            if (task["backend"] in self.cfg["backends"]
+                    and policy.is_local_agent(self.cfg, task["backend"])
+                    and policy.names(self.cfg, "agent_review")):
+                return policy.Route(None, task["backend"], None)
+            return None
+        r = policy.route(task, self.cfg, self.state(), self.ok)
+        if r and task["tier"] == "agent" and r.executor == self.cfg["roles"]["local_agent"]:
+            # Only first attempts that would otherwise use the local agent are eligible.
+            if not task["session"] and not task["push_target"] and CODE_TASK.search(task["prompt"]):
+                r.executor = self._trial(task, "local_agent_trial") or r.executor
+        return r
+
     def process(self, task) -> str:
         """Returns the task's new status, or 'skipped' if nothing can take it tonight."""
         task = self.size_up(task)
         tid = task["id"]
-        r = policy.route(task, self.cfg, self.state(), self.ok)
+        r = self.route(task)
         if r is None or self.slow.get((tid, r.executor), 0) >= SLOW_TURNS:
             return "skipped"
         self.log(f"#{tid} plan={r.planner} exec={r.executor} review={r.reviewer}")
-        if not db.claim(self.conn, tid, "planning" if r.planner else "running"):
+        if not db.claim(self.conn, tid, "planning" if r.planner else "running", task):
             return "skipped"  # cancelled or changed since it was picked
         t0 = time.monotonic()
         try:
@@ -254,7 +298,7 @@ class Night:
             prompt = f"Task:\n{task['prompt']}"
             if crit:
                 prompt += f"\n\nThe task is done only when:\n{crit}"
-            if attachments.files(task):
+            if attachments.files(task) and not task["pending_review"]:
                 prompt, cwd, send = self._attach(task, r.executor, prompt, work, cwd)
             if r.planner:
                 plan = self.call(r.planner, tid, "plan", prompt, PLAN_SYS)
@@ -265,7 +309,19 @@ class Night:
                 if plan := self._agent_plan(task, r.executor, prompt, work):
                     prompt += f"\n\nA plan to follow, written for this task:\n{plan}"
                     crit = crit or plan_criteria(plan)
-                answer = self._agent(task, r.executor, prompt, cwd)
+                try:
+                    answer = task["pending_review"] or self._agent(task, r.executor, prompt, cwd)
+                except TimedOut as stopped:
+                    # A hung tool can hold stdout open after the final reply. Only recover
+                    # a complete contract and subject it to the same checks and review.
+                    answer = stopped.result.text
+                    status, command = verify.contract(answer)
+                    if (status != "DONE" or not command or stopped.result.error
+                            or task["push_target"] or not policy.is_local_agent(self.cfg, r.executor)
+                            or not policy.names(self.cfg, "agent_review")):
+                        raise
+                    self.log(f"  #{tid} checking final reply recovered after timeout")
+                    answer = f"Recovered after {stopped}.\n\n{answer}"
                 ok, check, feedback = self._verify(r.executor, work, answer)
                 review, reviewer = "", None
                 if ok:
@@ -274,21 +330,30 @@ class Night:
                     if review and not passed(review):
                         ok, feedback = False, f"rejected by the reviewer ({reviewer}):\n{review}"
                 if not ok:
+                    db.update(self.conn, tid, pending_review=None)
                     self._write_result(task, r.executor, answer, work, check=check,
                                        accepted=False, review=review, reviewer=reviewer)
                     return self._retry(task, feedback=feedback,
                                        error=NOT_ACCEPTED + feedback.split("\n")[0][:200])
                 env = backends.environ(self.cfg["backends"].get(r.executor, {}), str(work))
-                pushed = push.run(self.cfg, work, task["prompt"], answer, env)
+                target = task["push_target"]
+                if target:
+                    # Consume permission before invoking host git, even if it crashes.
+                    db.update(self.conn, tid, push_target=None, pending_review=None)
+                pushed = push.run(self.cfg, work, target, answer, env)
                 if pushed:
                     self.log(f"  #{tid} push: {pushed.splitlines()[0][:120]}")
                 self._write_result(task, r.executor, answer, work, check=check, pushed=pushed,
                                    review=review, reviewer=reviewer)
+                if target and not pushed.startswith("Pushed "):
+                    db.update(self.conn, tid, status="failed", last_error=pushed[:1000])
+                    return "failed"
                 return self._done(task)
             if task["feedback"]:
                 prompt += f"\n\nA previous attempt was rejected. Reviewer feedback:\n{task['feedback']}"
             if policy.local_search(self.cfg, r.executor):
-                answer = self._research(task, r.executor, prompt, send)
+                answer, r.executor = self._research(task, r.executor, prompt, send)
+                db.update(self.conn, tid, backend=r.executor)
             else:
                 answer = self.call(r.executor, tid, "execute", prompt, EXEC_SYS,
                                    cwd=str(cwd) if cwd else None, files=send)
@@ -308,6 +373,11 @@ class Night:
             # One error attempt per run, so an outage can't use up every attempt in seconds.
             # Rejections (reviewer, agent check) retry straight away, carrying the feedback.
             # Scheduled tasks are also picked up by the every-minute job, so push them back.
+            if work and r.executor == self.cfg["roles"].get("local_agent_trial") and not \
+                    db.get(self.conn, tid)["pending_review"]:
+                # Give the remaining queue a turn, then use the baseline in the same run.
+                self.again.add(tid)
+                return self._retry(task, error=str(e))
             self.held.add(tid)
             outcome = self._retry(task, error=str(e))
             if task["run_after"] and outcome == "retried":
@@ -329,7 +399,10 @@ class Night:
         for i, name in enumerate(names):
             db.update(self.conn, tid, status="review")
             try:
-                return self.call(name, tid, "review", prompt, REVIEW_SYS), name
+                reply = self.call(name, tid, "review", prompt, REVIEW_SYS)
+                if not verdict(reply):
+                    raise BackendError(f"{name}: missing or ambiguous review verdict")
+                return reply, name
             except CeilingError:
                 raise
             except BackendError as e:
@@ -337,6 +410,8 @@ class Night:
                     raise
                 self.log(f"  #{tid}: reviewer {name} failed ({str(e)[:100]}); "
                          f"{names[i + 1]} reviews instead")
+        if r.reviewer:
+            raise BackendError("No reviewer available for this answer")
         return "", None
 
     def _side(self, tid, kind) -> Path:
@@ -352,15 +427,18 @@ class Night:
         nobody could do, returns "", so the task goes on as it would without a manager."""
         roles, tid = self.cfg["roles"], task["id"]
         managers = policy.names(self.cfg, role)
-        if not managers or executor != roles.get("local_agent"):
+        if not managers or not policy.is_local_agent(self.cfg, executor):
             return "", None
         for name in dict.fromkeys(managers + policy.names(self.cfg, "stand_in")):
             if name == executor or not self.ok(name):
                 continue
             in_work = self.cfg["backends"].get(name, {}).get("type") == "command"
             try:
-                return self.call(name, tid, kind, prompt, system,
-                                 cwd=str(work) if in_work else None), name
+                reply = self.call(name, tid, kind, prompt, system,
+                                  cwd=str(work) if in_work else None)
+                if kind == "review" and not verdict(reply):
+                    raise BackendError(f"{name}: missing or ambiguous review verdict")
+                return reply, name
             except BackendError as e:
                 self.log(f"  #{tid}: {name} couldn't {kind} ({str(e)[:100]})")
                 if isinstance(e, TimedOut):  # a manager's calls are short: one that hangs would
@@ -384,14 +462,19 @@ class Night:
 
     def _agent_review(self, task, executor, work, answer, check, crit) -> tuple[str, str | None]:
         """The manager reads work whose check passed. Returns its reply and its name."""
-        if not policy.names(self.cfg, "agent_review"):
+        if not policy.names(self.cfg, "agent_review") or not policy.is_local_agent(self.cfg, executor):
             return "", None
         done_when = f"\n\nDone when:\n{crit}" if crit else ""
         prompt = (f"Task:\n{task['prompt']}{done_when}\n\nThe end of the agent's reply:\n"
                   f"{answer.strip()[-3000:]}\n\nIts check, as night-elves ran it:\n{check}")
         db.update(self.conn, task["id"], status="review")
-        return self._manage("agent_review", executor, task, "review", prompt,
-                            AGENT_REVIEW_SYS, work)
+        review, name = self._manage("agent_review", executor, task, "review", prompt,
+                                    AGENT_REVIEW_SYS, work)
+        if not name:
+            self._write_result(task, executor, answer, work, check=check, accepted=False)
+            db.update(self.conn, task["id"], pending_review=answer)
+            raise BackendError("No valid review verdict available. Work saved for review.")
+        return review, name
 
     def _keep_transcript(self, tid, executor, e) -> None:
         """After a run that was working and then stopped (out of time, or failed part-way),
@@ -399,7 +482,7 @@ class Night:
         never got going has left nothing to hand over."""
         c = self.cfg["backends"].get(executor, {})
         if not policy.names(self.cfg, "agent_handoff") or outage(c.get("type"), e) \
-                or executor != self.cfg["roles"].get("local_agent"):
+                or not policy.is_local_agent(self.cfg, executor):
             return
         said = getattr(getattr(e, "result", None), "text", "").strip() or "(nothing)"
         why = " ".join(str(e).split())[:500]  # one line: _handoff splits on the blank line
@@ -425,22 +508,48 @@ class Night:
         gets it. The claims are checked by the same model in a call of its own, or by the
         backend its check_with names."""
         tid, c = task["id"], self.cfg["backends"][executor]
-        other = c.get("check_with")  # another backend, if a second pair of eyes is wanted
-        checker = other if other and self.ok(other) else executor
-        out = research.run(
-            prompt, task["prompt"],
-            lambda p, system: self.call(executor, tid, "execute", p, system, files=files),
-            lambda p, system: self.call(checker, tid, "review", p, system),
-            webtools.Session(c["search_url"], webtools.Reader.of(c)), research.Opts.of(c),
-            must=task["needs"] == "web", checker=checker)
+        must = task["needs"] == "web"
+        opts = research.Opts.of(c)
+        session = webtools.Session(c["search_url"], webtools.Reader.of(c))
+        trial = self._trial(task, "local_research_trial") if not files else None
+        plan = None
+        if trial and not must:
+            # Use the research model to decide whether pages are needed. Log planning
+            # separately so ordinary writing and JSON don't consume a research slot.
+            try:
+                plan = self.call(trial, tid, "plan", prompt,
+                                 research.PLAN_SYS.format(n=opts.max_queries, none=research.NONE))
+            except BackendError as e:
+                self.log(f"  #{tid} research planner failed ({e}); using {executor}")
+                trial = None
+            if plan is not None and not research.needs_search(plan):
+                trial = None
+
+        def run(writer):
+            other = self.cfg["backends"][writer].get("check_with")
+            checker = other if other and self.ok(other) else writer
+            return research.run(
+                prompt, task["prompt"],
+                lambda p, system: self.call(writer, tid, "execute", p, system, files=files),
+                lambda p, system: self.call(checker, tid, "review", p, system),
+                session, opts, must=must, checker=checker, plan=plan)
+
+        if trial:
+            self.log(f"  #{tid} local research trial: {trial}")
+            try:
+                return run(trial), trial
+            except BackendError as e:
+                self.log(f"  #{tid} research trial failed ({e}); using {executor}")
+        out = run(executor)
         if out is not None:
-            return out
+            return out, executor
         return (self.call(executor, tid, "execute", prompt, EXEC_SYS, files=files)
                 + "\n\n---\n*night-elves: the model judged that this task needed no web "
-                  "research, so this answer is from its own knowledge and the task's text.*")
+                  "research, so this answer is from its own knowledge and the task's text.*"), executor
 
     def _done(self, task) -> str:
-        db.update(self.conn, task["id"], status="done", last_error=None, feedback=None)
+        db.update(self.conn, task["id"], status="done", last_error=None, feedback=None,
+                  pending_review=None)
         return "done"
 
     def _why(self, task) -> str:
@@ -460,8 +569,8 @@ class Night:
         workspace's last one (agy's resume_args = ["--continue"])."""
         c, tid = self.cfg["backends"].get(executor, {}), task["id"]
         contract = CONTRACT.format(minutes=max(self.cfg["limits"]["check_timeout"] // 60, 1))
-        if push.asked(task["prompt"]):
-            contract += "\n\n" + push.NOTE
+        if task["push_target"]:
+            contract += "\n\n" + push.NOTE.format(target=task["push_target"])
         system = AGENT_SYS + (f" {c['notes']}" if c.get("notes") else "") + "\n\n" + contract
         fresh = c.get("session_args")
         resume = c.get("resume_args", fresh)
@@ -507,15 +616,16 @@ class Night:
             return (False, "The agent reported STATUS: INCOMPLETE.",
                     "You reported STATUS: INCOMPLETE. Finish what's left. Your summary then "
                     f"ended:\n{answer.strip()[-1500:]}")
-        if check is None or not check:
-            return True, ("No check command was given, so nothing was re-run." if check is None
-                          else "The agent said nothing could be checked by a command (CHECK: none)."), ""
+        if not check or verify.NOOP.fullmatch(check) or check.startswith("#"):
+            note = "Missing or ineffective CHECK command. Supply one executable test of the result."
+            return False, note, note
         limit = self.cfg["limits"]["check_timeout"]
         env = backends.environ(self.cfg["backends"].get(executor, {}), str(work))
         try:
             code, out = verify.run_check(check, work, env, limit, verify.secrets(self.cfg))
-        except OSError as e:
-            return True, f"The check `{check}` was not run: {e}", ""
+        except (OSError, ValueError) as e:
+            note = f"Could not run the check in the sandbox: {e}"
+            return False, note, note
         what = f"timed out after {limit} s" if code is None else f"exited {code}"
         note = f"`{check}` {what}.\n\n```\n{out or '(no output)'}\n```"
         if code == 0:
@@ -623,10 +733,10 @@ class Night:
         stale = db.requeue_stale(self.conn)
         if stale:
             self.log(f"requeued {stale} task(s) left over from an interrupted run")
-        deadline = time.monotonic() + self.cfg["limits"]["max_minutes"] * 60
+        self.deadline = time.monotonic() + self.cfg["limits"]["max_minutes"] * 60
         skipped: list[int] = []
         handled = 0
-        while time.monotonic() < deadline and (max_tasks is None or handled < max_tasks):
+        while time.monotonic() < self.deadline and (max_tasks is None or handled < max_tasks):
             task = db.next_task(self.conn, [*skipped, *self.held, *self.again],
                                 db.iso(self.now()), due_only)
             if task is None:

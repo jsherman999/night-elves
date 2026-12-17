@@ -42,7 +42,7 @@ class Base(unittest.TestCase):
         self.cfg = make_cfg(self.tmp)
         self.conn = db.connect(":memory:")
     def night(self, day, hour=2, **fakes):
-        self.fakes = {"local": Fake("local answer"), "claude_api": Fake("PASS\nfine", usd=0.5),
+        self.fakes = {"local": Fake(lambda p, s: "PASS" if s and "reviewing" in s else "local answer"), "claude_api": Fake("PASS\nfine", usd=0.5),
                       "claude_cli": Fake("cli answer"), **fakes}
         return Night(self.cfg, self.conn, self.fakes, now_fn=at(day, hour), log=lambda *_: None)
 
@@ -229,7 +229,7 @@ class DispatchTests(Base):
         self.assertTrue(ta["last_error"].startswith("not accepted"))
         self.assertIn("not accepted", open(ta["result_path"]).read())  # last attempt is kept
 
-    def test_agent_check_none_is_accepted_and_a_check_is_sandboxed(self):
+    def test_agent_check_none_is_rejected_and_a_check_is_sandboxed(self):
         self.agent_cfg()
         a = db.add_task(self.conn, "look something up", tier="agent")
         b = db.add_task(self.conn, "sneaky", tier="agent")
@@ -237,7 +237,7 @@ class DispatchTests(Base):
         agent = Fake(lambda p, s: "found it\nSTATUS: DONE\nCHECK: none" if "look" in p else
                      f"STATUS: DONE\nCHECK: touch {outside}")
         self.night(18, hour=2, claude_agent=agent).run()
-        self.assertEqual(db.get(self.conn, a)["status"], "done")
+        self.assertEqual(db.get(self.conn, a)["status"], "failed")
         self.assertIn("CHECK: none", open(db.get(self.conn, a)["result_path"]).read())
         self.assertFalse(os.path.exists(outside))  # the check can't write outside the workspace
         self.assertIn("Operation not permitted", db.get(self.conn, b)["feedback"])
@@ -249,7 +249,7 @@ class DispatchTests(Base):
         def work(prompt, system):
             if agent.args[0] == "--resume":
                 raise BackendError("claude_agent: exit 1: No conversation found with session ID: 1234")
-            return "STATUS: DONE\nCHECK: true"
+            return "STATUS: DONE\nCHECK: test -d ."
         agent = Fake(work)
         self.night(18, hour=2, claude_agent=agent).run()
         t = db.get(self.conn, tid)
@@ -267,7 +267,7 @@ class DispatchTests(Base):
         easy = db.add_task(self.conn, "easy", tier="agent")
         hard = db.add_task(self.conn, "hard", tier="agent", priority=2)
         la = Fake("STATUS: INCOMPLETE")  # never finishes
-        claude = Fake("STATUS: DONE\nCHECK: true")
+        claude = Fake("STATUS: DONE\nCHECK: test -d .")
         self.night(18, hour=2, claude_agent=claude, local_agent=la).run()
         self.assertEqual(len(la.calls), 2)  # escalate_after
         self.assertIn("Playwright is installed.", la.calls[0][1])
@@ -278,7 +278,7 @@ class DispatchTests(Base):
                          ["claude_agent", "claude_agent"])
         # By day, Claude's window is shut but the local agent runs.
         day = db.add_task(self.conn, "by day", tier="agent")
-        self.night(18, hour=12, local_agent=Fake("STATUS: DONE\nCHECK: true")).run()
+        self.night(18, hour=12, local_agent=Fake("STATUS: DONE\nCHECK: test -d .")).run()
         self.assertEqual(db.get(self.conn, day)["backend"], "local_agent")
 
     def local_agent_cfg(self, **more):
@@ -296,8 +296,8 @@ class DispatchTests(Base):
             order.append("slow" if "Task:\nslow" in prompt else "other")
             if order[-1] == "slow":
                 raise TimedOut("local_agent: timed out after 5400 s", Result("", 900, 30))
-            return "STATUS: DONE\nCHECK: true"
-        la, claude = Fake(work), Fake("finished it\nSTATUS: DONE\nCHECK: true")
+            return "STATUS: DONE\nCHECK: test -d ."
+        la, claude = Fake(work), Fake("finished it\nSTATUS: DONE\nCHECK: test -d .")
         n = self.night(18, hour=2, local_agent=la, claude_agent=claude)
         stats = n.run()
         # The others ran before the slow task's second turn; then Claude's agent took it over.
@@ -356,7 +356,7 @@ class DispatchTests(Base):
         tid = db.add_task(self.conn, "x", tier="agent")
         db.update(self.conn, tid, session="local_agent 11111111-2222-3333-4444-555555555555",
                   attempts=1, last_error='local_agent: exit 1: Error: {"type": "compaction.failed"}')
-        la = Fake("STATUS: DONE\nCHECK: true")
+        la = Fake("STATUS: DONE\nCHECK: test -d .")
         self.night(18, hour=2, local_agent=la).run()
         t = db.get(self.conn, tid)
         self.assertEqual(t["status"], "done")
@@ -374,14 +374,14 @@ class DispatchTests(Base):
         self.managed_cfg("agent_review")
         tid = db.add_task(self.conn, "build it", tier="agent", criteria="it has tests")
         verdicts = iter(["FAIL\nlogsum.py ignores --top", "PASS\nall there"])
-        codex, la = Fake(lambda p, s: next(verdicts)), Fake("built\nSTATUS: DONE\nCHECK: true")
-        claude = Fake("STATUS: DONE\nCHECK: true")
+        codex, la = Fake(lambda p, s: next(verdicts)), Fake("built\nSTATUS: DONE\nCHECK: test -d .")
+        claude = Fake("STATUS: DONE\nCHECK: test -d .")
         stats = self.night(18, hour=2, local_agent=la, codex=codex, claude_agent=claude).run()
         t = db.get(self.conn, tid)
         self.assertEqual((stats["done"], t["backend"], t["attempts"]), (1, "local_agent", 1))
         self.assertEqual(codex.cwd, os.path.join(self.tmp, "work", str(tid)))
         self.assertIn("checking work", codex.calls[0][1])
-        for part in ("build it", "it has tests", "built", "`true` exited 0"):
+        for part in ("build it", "it has tests", "built", "`test -d .` exited 0"):
             self.assertIn(part, codex.calls[0][0])
         # The agent's second run was told what the reviewer found.
         self.assertIn("rejected by the reviewer (codex)", la.calls[1][0])
@@ -393,16 +393,16 @@ class DispatchTests(Base):
         self.assertEqual((db.get(self.conn, hard)["backend"], len(codex.calls)),
                          ("claude_agent", 2))
 
-    def test_manager_is_not_asked_when_the_check_fails_and_never_holds_up_a_task(self):
+    def test_unavailable_required_manager_leaves_verified_work_pending(self):
         self.managed_cfg("agent_review", "agent_plan", "agent_handoff")
         del self.cfg["backends"]["claude_agent"]
         bad = db.add_task(self.conn, "bad", tier="agent")
         codex = Fake(fail=99)  # out of quota: every call fails
-        replies = iter(["STATUS: DONE\nCHECK: false", "STATUS: DONE\nCHECK: true"])
+        replies = iter(["STATUS: DONE\nCHECK: false", "STATUS: DONE\nCHECK: test -d ."])
         la = Fake(lambda p, s: next(replies))
         n = self.night(18, hour=2, local_agent=la, codex=codex)
         stats = n.run()
-        self.assertEqual((stats["done"], db.get(self.conn, bad)["attempts"]), (1, 1))
+        self.assertEqual((stats["done"], db.get(self.conn, bad)["attempts"]), (0, 2))
         self.assertEqual(n.down, {"codex"})  # after three failures it is left alone
         self.assertNotIn("Review", open(db.get(self.conn, bad)["result_path"]).read())
 
@@ -413,8 +413,8 @@ class DispatchTests(Base):
         def hang(prompt, system):
             raise TimedOut("codex: timed out after 300 s", Result(""))
         codex = Fake(hang)
-        n = self.night(18, hour=2, local_agent=Fake("STATUS: DONE\nCHECK: true"), codex=codex)
-        self.assertEqual((n.run()["done"], len(codex.calls), n.down), (3, 1, {"codex"}))
+        n = self.night(18, hour=2, local_agent=Fake("STATUS: DONE\nCHECK: test -d ."), codex=codex)
+        self.assertEqual((n.run()["done"], len(codex.calls), n.down), (0, 1, {"codex"}))
 
     def test_manager_leaves_a_note_for_the_run_after_one_that_stopped(self):
         self.managed_cfg("agent_handoff")
@@ -424,7 +424,7 @@ class DispatchTests(Base):
             if len(la.calls) == 1:
                 raise TimedOut("local_agent: timed out after 5400 s",
                                Result("wrote inv.py, now running the tests again", 900, 30))
-            return "STATUS: DONE\nCHECK: true"
+            return "STATUS: DONE\nCHECK: test -d ."
         la, codex = Fake(work), Fake("inv.py is finished. Run the tests once, then report.")
         self.night(18, hour=2, local_agent=la, codex=codex).run()
         self.assertEqual(db.get(self.conn, tid)["status"], "done")
@@ -443,7 +443,7 @@ class DispatchTests(Base):
         def stop(prompt, system):
             if e := next(errors, None):
                 raise e
-            return "STATUS: DONE\nCHECK: true"
+            return "STATUS: DONE\nCHECK: test -d ."
         self.night(19, hour=2, local_agent=Fake(stop), codex=codex).run()
         self.assertEqual(len(codex.calls), 2)
         self.assertIn("printed:\n(nothing)", codex.calls[1][0])
@@ -458,7 +458,7 @@ class DispatchTests(Base):
             if "planning" in system:
                 return "1. write tool.py\nDone when:\n- tool.py prints 42"
             return "FAIL\nprints 41" if sum("checking" in s for _, s in codex.calls) == 1 else "PASS"
-        codex, la = Fake(manager), Fake("STATUS: DONE\nCHECK: true")
+        codex, la = Fake(manager), Fake("STATUS: DONE\nCHECK: test -d .")
         self.night(18, hour=2, local_agent=la, codex=codex).run()
         self.assertEqual(db.get(self.conn, tid)["status"], "done")
         kinds = ["plan" if "planning" in s else "review" for _, s in codex.calls]
@@ -486,7 +486,7 @@ class DispatchTests(Base):
         self.cfg["roles"]["stand_in"] = "cmd_review"
         agent = db.add_task(self.conn, "build it", tier="agent")
         verdicts = iter(["FAIL\nno tests", "PASS"])
-        spare, la = Fake(lambda p, s: next(verdicts)), Fake("STATUS: DONE\nCHECK: true")
+        spare, la = Fake(lambda p, s: next(verdicts)), Fake("STATUS: DONE\nCHECK: test -d .")
         n = self.night(18, hour=2, local_agent=la, codex=Fake(fail=99), cmd_review=spare)
         n.run()
         t = db.get(self.conn, agent)
@@ -503,21 +503,21 @@ class DispatchTests(Base):
         self.assertEqual((t["status"], len(spare.calls), len(local.calls)), ("done", 1, 1))
         self.assertIn("## Review (cmd_review)", open(t["result_path"]).read())
         # when the stand-in fails too, an answer falls to the local reviewer and an agent's
-        # work is accepted on its check, as it would be with no manager
+        # work stays pending until a manager can give a verdict
         tid = db.add_task(self.conn, "summarise more logs")
         other = db.add_task(self.conn, "build another", tier="agent")
         local = Fake(lambda p, s: "PASS" if "reviewing" in s else "answer")
-        self.night(6, hour=2, local=local, local_agent=Fake("STATUS: DONE\nCHECK: true"),
+        self.night(6, hour=2, local=local, local_agent=Fake("STATUS: DONE\nCHECK: test -d ."),
                    codex=Fake("PASS"), cmd_review=Fake(fail=99)).run()
         self.assertIn("## Review (local)", open(db.get(self.conn, tid)["result_path"]).read())
         t = db.get(self.conn, other)
-        self.assertEqual((t["status"], t["attempts"]), ("done", 0))
+        self.assertEqual((t["status"], t["attempts"]), ("queued", 1))
         self.assertNotIn("## Review", open(t["result_path"]).read())
         # a manager role that isn't set stays off: the stand-in doesn't take it up
         self.cfg["roles"]["agent_review"] = ""
         quiet = db.add_task(self.conn, "build a third", tier="agent")
         spare = Fake("PASS")
-        self.night(21, hour=2, local_agent=Fake("STATUS: DONE\nCHECK: true"), cmd_review=spare).run()
+        self.night(21, hour=2, local_agent=Fake("STATUS: DONE\nCHECK: test -d ."), cmd_review=spare).run()
         self.assertEqual((db.get(self.conn, quiet)["status"], len(spare.calls)), ("done", 0))
 
     def test_roles_that_list_several_backends_use_the_first_that_can_run(self):
@@ -529,7 +529,7 @@ class DispatchTests(Base):
                                  agent_review=["codex", "gemini"], second_opinion=["codex", "gemini"])
         # a hard agent task at noon: Claude's agent is outside its hours, so Gemini's takes it
         hard = db.add_task(self.conn, "hard", tier="agent", priority=1)
-        ga, ca = Fake("STATUS: DONE\nCHECK: true"), Fake("STATUS: DONE\nCHECK: true")
+        ga, ca = Fake("STATUS: DONE\nCHECK: test -d ."), Fake("STATUS: DONE\nCHECK: test -d .")
         self.night(18, hour=12, local_agent=Fake("x"), gemini_agent=ga, claude_agent=ca).run()
         self.assertEqual((db.get(self.conn, hard)["backend"], len(ca.calls)), ("gemini_agent", 0))
         # at night Claude's agent is first again
@@ -539,7 +539,7 @@ class DispatchTests(Base):
         # the local agent's work: Codex fails, so the next reviewer in the list reads it
         easy = db.add_task(self.conn, "easy", tier="agent")
         gem = Fake("PASS")
-        self.night(20, hour=2, local_agent=Fake("STATUS: DONE\nCHECK: true"), codex=Fake(fail=99),
+        self.night(20, hour=2, local_agent=Fake("STATUS: DONE\nCHECK: test -d ."), codex=Fake(fail=99),
                    gemini=gem, claude_agent=ca).run()
         self.assertIn("## Review (gemini)", open(db.get(self.conn, easy)["result_path"]).read())
         # a frontier answer with no API allowance and no Claude subscription backend running
@@ -558,7 +558,7 @@ class DispatchTests(Base):
         del self.cfg["backends"]["claude_agent"]
         self.cfg["backends"]["local_agent"].update(session_args=[], resume_args=["--continue"])
         tid = db.add_task(self.conn, "build it", tier="agent")
-        replies = iter(["STATUS: DONE\nCHECK: false", "STATUS: DONE\nCHECK: true"])
+        replies = iter(["STATUS: DONE\nCHECK: false", "STATUS: DONE\nCHECK: test -d ."])
         seen = []
         la = Fake(lambda p, s: (seen.append(la.args), next(replies))[1])
         self.night(18, hour=2, local_agent=la).run()
@@ -619,7 +619,7 @@ class DispatchTests(Base):
 
     def test_passed(self):
         self.assertTrue(passed("PASS\nok") and passed("\n pass") and passed("`PASS`"))
-        self.assertTrue(passed("Looks fine to me."))  # no verdict at all: don't fail the work
+        self.assertFalse(passed("Looks fine to me."))
         for review in ("FAIL: nope", "**FAIL**\nmissing tests", "## Verdict: FAIL",
                        "**Verdict:** FAIL", "Here is my review.\nIt FAILS the second check.",
                        "> FAIL"):
@@ -677,7 +677,7 @@ class ScheduleTests(Base):
         return lambda: self.t
 
     def night_at(self, day, hour, minute=0, **fakes):
-        self.fakes = {"local": Fake("local answer"), "claude_api": Fake("PASS\nfine", usd=0.5),
+        self.fakes = {"local": Fake(lambda p, s: "PASS" if s and "reviewing" in s else "local answer"), "claude_api": Fake("PASS\nfine", usd=0.5),
                       "claude_cli": Fake("cli answer"), **fakes}
         return Night(self.cfg, self.conn, self.fakes, now_fn=self.clock(day, hour, minute),
                      log=lambda *_: None)
@@ -1428,7 +1428,7 @@ class FileTests(Base):
         tid = self.add(("big.bin", b"\x00" * 1000), ("shot.png", PNG), tier="agent")
         def work(prompt, system):
             open(os.path.join(agent.cwd, "input", "1-big.bin"), "wb").write(b"changed")
-            return "done\nSTATUS: DONE\nCHECK: none"
+            return "done\nSTATUS: DONE\nCHECK: grep -q changed input/1-big.bin"
         agent = Fake(work)
         self.night(18, hour=2, claude_agent=agent).run()
         self.assertIn("input/1-big.bin (data, 1000 bytes)", agent.calls[0][0])
@@ -1750,7 +1750,7 @@ class SizeUpAndUsageTests(Base):
             if system and system.startswith("Sort a task"):
                 return next(v for k, v in verdicts.items() if k in prompt)
             return "local answer"
-        agent = Fake("built it\nSTATUS: DONE\nCHECK: none")
+        agent = Fake("built it\nSTATUS: DONE\nCHECK: test -d .")
         self.night(18, hour=2, local=Fake(local), claude_agent=agent).run()
         b, n, p = (db.get(self.conn, i) for i in (build, news, poem))
         self.assertEqual((b["tier"], b["needs"], b["backend"]), ("agent", "agent", "claude_agent"))
@@ -2240,11 +2240,11 @@ class LocalSearchTests(Base):
         final = fixed.replace("25 MHz", "10 MHz (https://loom.example/3b2/)")
         m = Model(plan="1. 3b2 emulator\n- \"simh 3b2\"\n", pick="1, 3, 2", read=self.read,
                   write=draft, fix=[fixed, final],
-                  check="- \"It runs at 25 MHz\": the notes say 10 MHz")
+                  check=["- \"It runs at 25 MHz\": the notes say 10 MHz", "OK"])
         out = research.run("Task:\nwhere is the 3b2 emulator?", "where is the 3b2 emulator?",
                            m, m, web_, research.Opts(max_pages=5), checker="qwen")
         stages = [s for s, _ in m.calls]
-        self.assertEqual(stages, ["plan", "pick", "read", "read", "read", "read", "write", "fix", "check", "fix"])
+        self.assertEqual(stages, ["plan", "pick", "read", "read", "read", "read", "write", "fix", "check", "fix", "check"])
         self.assertEqual(web_.searches, ["3b2 emulator", "simh 3b2"])
         self.assertIn("1. Loom 3B2\n   https://loom.example/3b2/", m.calls[1][1])
         self.assertIn("3. Open SIMH", m.calls[1][1])  # results are merged without repeats
@@ -2256,7 +2256,7 @@ class LocalSearchTests(Base):
         self.assertIn("Source: https://loom.example/3b2/\n- The 3B2/400 has a WE 32100 CPU", notes)
         self.assertNotIn("1984", notes)  # its quote isn't on the page
         self.assertIn("- DMD_Utilities holds 12 disk images", notes)
-        self.assertIn("- There is a TCP-IP folder (no quote given)", notes)
+        self.assertNotIn("There is a TCP-IP folder", notes)
         self.assertNotIn("blog.example", notes.split("Research notes:")[1])
         # Links: the made-up one and the dead one go back; the file is there, so it stays.
         problems = m.calls[7][1]
@@ -2266,8 +2266,7 @@ class LocalSearchTests(Base):
         self.assertIn("It runs at 25 MHz", m.calls[9][1])  # the checker's finding goes back too
         body, rec = out.split("\n\n---\n")
         self.assertEqual(body, final)
-        self.assertIn("2 searches; notes taken from 3 pages (4 notes; 1 more dropped because "
-                      "their quote wasn't on the page)", rec)
+        self.assertIn("2 searches; notes taken from 3 pages (3 notes; 2 more dropped for missing or unmatched quotes)", rec)
         self.assertIn("Read, but nothing useful for the task: <https://blog.example/list>", rec)
         self.assertIn("Couldn't open: <https://loom.example/gone.html> (HTTP 404)", rec)
         self.assertIn("Links in the result: 3. 2 are pages notes were taken from; 1 more were seen "
@@ -2275,28 +2274,26 @@ class LocalSearchTests(Base):
         self.assertIn("Claim check by qwen: 1 unsupported claim(s) were sent back", rec)
         self.assertNotIn("made up", rec)
 
-    def test_research_record_names_what_the_model_would_not_fix(self):
+    def test_research_requires_valid_sources_and_a_readable_claim_verdict(self):
         web_ = Web(self.RESULTS, self.PAGES)
         bad = "See https://simh.example/ and https://made-up.example/x and https://loom.example/gone.html"
         m = Model(plan="3b2 emulator\nsimh 3b2", pick="none of them", read=self.read, write=bad,
                   fix=bad, check="OK")
-        out = research.run("p", "where is it?", m, m, web_, research.Opts())
-        self.assertIn("**Dead links still in the result:** <https://loom.example/gone.html>", out)
-        self.assertIn("came from no source (treat as made up):** <https://made-up.example/x>", out)
-        self.assertIn("Claim check: every claim was found in the notes.", out)
+        with self.assertRaisesRegex(BackendError, "untraceable citations"):
+            research.run("p", "where is it?", m, m, web_, research.Opts())
         m = Model(plan="3b2 emulator", pick="1", read=self.read, write="It is at https://loom.example/3b2/.")
         out = research.run("p", "where?", m, None, Web(self.RESULTS, self.PAGES), research.Opts(min_pages=1))
         self.assertEqual([s for s, _ in m.calls], ["plan", "pick", "read", "read", "write"])  # nothing to fix
         self.assertIn("**Claims were not checked against the notes** (no checker available).", out)
-        for reply, why in ((BackendError("local: empty response"), "the checker failed: local: empty response"),
-                           ("Looks fine to me!", "the checker's reply couldn't be read")):
+        for reply, why in ((BackendError("local: empty response"), "local: empty response"),
+                           ("Looks fine to me!", "no readable verdict")):
             def check(p, s, reply=reply):
                 if isinstance(reply, Exception):
                     raise reply
                 return reply
             m = Model(plan="3b2 emulator", pick="1", read=self.read, write="It is at https://loom.example/3b2/.")
-            out = research.run("p", "where?", m, check, Web(self.RESULTS, self.PAGES), research.Opts(min_pages=1))
-            self.assertIn(f"**Claims were not checked against the notes** ({why}).", out)
+            with self.assertRaisesRegex(BackendError, why):
+                research.run("p", "where?", m, check, Web(self.RESULTS, self.PAGES), research.Opts(min_pages=1))
         # Typographic hyphens and quotes in a model's quote still match the page.
         kept, _, lost = research._notes("- Dated \u201c2026\u201111\u201103\u201d", "", "status (2026-11-03): done")
         self.assertEqual((len(kept), lost), (1, 0))
@@ -2537,10 +2534,10 @@ class PushTests(Base):
         self.git("commit", "-qam", "two", cwd=self.clone)
         self.cfg["push"]["owners"] = ["jsherman999"]
 
-    def run_push(self, prompt="change it, commit and push", answer="PUSH: app main\nSTATUS: DONE"):
+    def run_push(self, target="jsherman999/app@main", answer="PUSH: app main\nSTATUS: DONE"):
         from pathlib import Path
         with mock.patch.object(self.push, "DEST", self.remote):  # instead of GitHub
-            return self.push.run(self.cfg, Path(self.work), prompt, answer, dict(os.environ))
+            return self.push.run(self.cfg, Path(self.work), target, answer, dict(os.environ))
 
     def test_a_requested_push_goes_from_the_host(self):
         note = self.run_push()
@@ -2575,7 +2572,10 @@ class PushTests(Base):
         self.assertEqual(self.git("--git-dir", self.remote, "log", "-1", "--format=%s", "main"), "one")
 
     def test_pushes_that_are_not_allowed(self):
-        self.assertIn("didn't, so nothing", self.run_push(prompt="change it"))
+        self.assertIn("No explicit push target", self.run_push(target=None))
+        self.assertIn("does not match", self.run_push(target="jsherman999/other@main"))
+        self.assertIn("does not match", self.run_push(target="jsherman999/app@dev"))
+        self.assertIn("Expected one PUSH", self.run_push(answer="PUSH: app main\nPUSH: app feature"))
         self.assertIn("no PUSH line", self.run_push(answer="STATUS: DONE"))
         self.assertIn("outside the workspace", self.run_push(answer="PUSH: ../.. main"))
         self.assertIn("not a valid branch", self.run_push(answer="PUSH: app ..bad"))

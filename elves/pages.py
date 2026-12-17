@@ -221,6 +221,9 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
 <input name=at placeholder="run at (optional): 01:30, 2pm, 2026-11-20 07:05">
 <textarea name=criteria rows=2 placeholder="Done when (optional): e.g. the tests pass and there is a screenshot of each form"></textarea>
 <input name=from id=from placeholder="Use results of tasks (optional): 9, 12">
+<details><summary>Authorize a GitHub push (agent only)</summary>
+<label for=push_target>Leave blank to keep changes local</label>
+<input id=push_target name=push_target placeholder="owner/repo@branch" autocomplete=off></details>
 <label for=files>Files or images (optional, up to {attachments.MAX_FILES})</label>
 <input id=files name=files type=file multiple>
 <p class=hint>Text files up to 200 KB work with any tier. Images and PDFs need Claude or the
@@ -392,11 +395,15 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 {tier_help(t['tier'])}
 <label for=criteria>Done when (optional)</label>
 <textarea id=criteria name=criteria rows=2>{e(t['criteria'] or '')}</textarea>
+<label for=push_target>Authorize a GitHub push (agent only, blank keeps changes local)</label>
+<input id=push_target name=push_target placeholder="owner/repo@branch" autocomplete=off>
 <label for=at>Run at (empty = the nightly run)</label>
 <input id=at name=at value="{e(at)}" placeholder="01:30, 2pm, 2026-11-20 07:05">
 <div class=btns><button>Save changes</button></div></form>"""
         if t["criteria"]:
             about += f"<p class=mute><b>Done when:</b> {e(t['criteria'])}</p>"
+    if t["push_target"]:
+        about += f"<p>Push authorized for <code>{e(t['push_target'])}</code>. Saving edits or requeueing clears this permission unless reauthorized.</p>"
     if fs and readonly:
         about += f"<p class=mute>{len(fs)} attached file{'s' if len(fs) > 1 else ''} (not shown at this address).</p>"
     elif fs:

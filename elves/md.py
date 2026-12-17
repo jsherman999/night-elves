@@ -171,7 +171,7 @@ def inline(text: str) -> str:
         cut = trail.group(0) if trail and not (trail.group(0).startswith(")") and "(" in url) else ""
         url = url[:len(url) - len(cut)] if cut else url
         return hold(_link(escape(url), url)) + cut  # escaped with the rest of the line
-    text = re.sub(r"https?://[^\s<>\x00]+", bare, text)
+    text = re.sub(r"https?://[^\s<>\x00【】]+", bare, text)
     text = _emphasis(escape(text))
     return re.sub(r"\x00(\d+)\x00", lambda m: held[int(m.group(1))], text)
 

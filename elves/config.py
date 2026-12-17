@@ -25,6 +25,9 @@ DEFAULTS = {
               "local_vision": "",  # a local model that sees images, e.g. "local_vision"
               "local_review": "",  # reviews local answers; "" = the local model itself
               "local_agent": "",  # agent tasks try this first, e.g. "local_agent" (opencode)
+              "local_agent_trial": "",  # first attempts only, limited by backend.trial_tasks
+              "local_research_trial": "",  # only after the local planner decides to search
+              "vision_fallback": "",  # second local vision model for a retry
               # A manager for the local agent, e.g. "codex" for each: it reads the workspace.
               "agent_plan": "",     # writes the plan the local agent follows
               "agent_review": "",   # reads work whose check passed, before it is accepted
@@ -70,6 +73,13 @@ def load(path: str | None = None) -> dict:
                                            and all(isinstance(n, str) for n in v)):
             raise ValueError(f"roles.{role} must be a backend's name"
                              + (", or a list of them" if role in ROLE_LISTS else ""))
+    for role, expected in (("local_agent_trial", "command"), ("local_research_trial", "openai_compat")):
+        name = cfg["roles"].get(role)
+        if name:
+            c = cfg["backends"].get(name, {})
+            count = c.get("trial_tasks", 0)
+            if c.get("type") != expected or type(count) is not int or count < 1:
+                raise ValueError(f"{role} requires a {expected} backend with positive trial_tasks")
     day = cfg["budget"]["cycle_day"]
     if not 1 <= day <= 28:
         raise ValueError("budget.cycle_day must be between 1 and 28")

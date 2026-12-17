@@ -253,7 +253,9 @@ def agents(s: Setup) -> Fig:
     else:
         f.box(775, 132, 260, 64, ["No Claude agent is set up", "the local agent keeps the task"], "fail")
     if la:
-        f.box(450, 248, 280, 58, ["The local agent works on it", s.tag(la), s.hours(la)], s.kind(la))
+        trial = s.name("local_agent_trial")
+        label = f"First try if eligible: {trial}" if trial else "The local agent works on it"
+        f.box(450, 248, 280, 58, [label, s.tag(la), s.hours(la)], s.kind(la))
     else:
         f.box(450, 248, 280, 58, ["No local agent is set up", "every agent task goes to Claude's agent"])
     f.ask(450, 368, 250, 90, ["How did the", "run end?"])
@@ -275,7 +277,7 @@ def agents(s: Setup) -> Fig:
     else:
         f.box(450, 782, 280, 52, ["No second reader", "roles.agent_review is not set"])
     f.ask(450, 878, 220, 80, ["PASS?"])
-    f.box(450, 976, 330, 50, ["Done", "workspace committed; pushed to GitHub if asked"], "end")
+    f.box(450, 976, 330, 50, ["Done", "GitHub push requires an authorized target"], "end")
     f.box(775, 684, 260, 76, ["A failed attempt", "the reason goes back to the agent,",
                               "which carries on in its session"], "fail")
     f.box(775, 976, 220, 50, ["Failed", f"after {most} failed attempts"], "fail")
@@ -322,8 +324,8 @@ FAILURES = (
     ("The task reaches its API spending limit",
      "Failed at once, since trying again would be refused again ([budget] max_usd_per_task)."),
     ("A reviewer or the agent's manager can't answer",
-     "The task carries on without it: roles.stand_in does the job if one is set, then the "
-     "local reviewer for an answer; a manager's step nobody can do is skipped."),
+     "A stand-in can review the work. If no reviewer can give a verdict, the task waits. "
+     "The next run rechecks saved agent work and asks for a review again."),
     ("A task failed, or its result isn't what you wanted",
      "On the task's page: Run again, or add instructions and resubmit. Guide / fix has a "
      "frontier model read the run and write those instructions for you to edit."),

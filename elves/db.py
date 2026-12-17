@@ -3,6 +3,7 @@ from __future__ import annotations
 import json, re, sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from . import push
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -24,6 +25,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   images TEXT,                               -- 0.4.0 only; moved to files
   files TEXT,                                -- JSON [{name, kind, size}] in attachments/<id>/
   criteria TEXT,                             -- "done when": what the result must satisfy
+  push_target TEXT,                          -- explicit GitHub owner/repo@branch, agent only
+  pending_review TEXT,                       -- checked agent reply awaiting a manager
   session TEXT,                              -- "<backend> <id>" of the agent session to resume
   needs TEXT,                                -- auto tier: agent | web | answer, decided once
   secs REAL,                                 -- wall-clock seconds spent on it, all attempts
@@ -63,7 +66,8 @@ def connect(path: str) -> sqlite3.Connection:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
     for col, kind in (("run_after", "TEXT"), ("images", "TEXT"), ("files", "TEXT"),
                       ("criteria", "TEXT"), ("session", "TEXT"),  # before 0.2/0.4/0.5/0.7
-                      ("needs", "TEXT"), ("secs", "REAL"),  # before 0.9
+                      ("push_target", "TEXT"), ("pending_review", "TEXT"),
+                      ("needs", "TEXT"), ("secs", "REAL"),
                       ("archived", "INTEGER NOT NULL DEFAULT 0"), ("budget_from", "TEXT"),
                       ("timeouts", "INTEGER NOT NULL DEFAULT 0")):  # agent time limits
         if col not in cols:
@@ -81,7 +85,7 @@ def connect(path: str) -> sqlite3.Connection:
 
 def add_task(conn, prompt: str, source="cli", priority=5, tier="auto", parent_id=None,
              run_after: str | None = None, files=(), on_insert=None, vision=False,
-             criteria: str | None = None) -> int:
+             criteria: str | None = None, push_target: str | None = None) -> int:
     """on_insert(id) runs before the commit (attachments use it to move their files into
     place), so other connections never see the task without them. If it raises, nothing is
     added."""
@@ -91,9 +95,10 @@ def add_task(conn, prompt: str, source="cli", priority=5, tier="auto", parent_id
     try:
         cur = conn.execute(
             "INSERT INTO tasks (created_at, updated_at, source, prompt, priority, tier, parent_id,"
-            " run_after, files, criteria) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " run_after, files, criteria, push_target) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (now, now, source, prompt, int(priority), tier, parent_id, run_after,
-             json.dumps(list(files)) if files else None, (criteria or "").strip() or None))
+             json.dumps(list(files)) if files else None, (criteria or "").strip() or None,
+             push.validate(push_target, tier)))
         if on_insert:
             on_insert(cur.lastrowid)
     except BaseException:
@@ -135,6 +140,12 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         fields["priority"] = int(fields["priority"])
     if "criteria" in fields:
         fields["criteria"] = (fields["criteria"] or "").strip() or None
+    if {"prompt", "tier", "criteria", "push_target"} & fields.keys():
+        fields["pending_review"] = None
+    if "push_target" in fields:
+        fields["push_target"] = push.validate(fields["push_target"], fields.get("tier", t["tier"]))
+    elif {"prompt", "criteria", "tier"} & fields.keys():
+        fields["push_target"] = None
     if "prompt" in fields or "tier" in fields:
         fields["needs"] = None  # an edited auto task is sized up again
     fields["updated_at"] = iso()
@@ -154,7 +165,7 @@ def cancel(conn, task_id: int) -> None:
 def requeue(conn, task_id: int) -> None:
     """Back into the queue with fresh attempts: for failed, cancelled or finished tasks."""
     change(conn, task_id, ("failed", "cancelled", "done"), status="queued", attempts=0, timeouts=0,
-           last_error=None, archived=0, budget_from=iso())  # a fresh run, a fresh ceiling
+           last_error=None, archived=0, budget_from=iso(), push_target=None)
 
 def archive(conn, task_id: int, on: bool = True) -> None:
     """Take a finished, failed or cancelled task off the recent list (or put it back). Its row,
@@ -201,10 +212,15 @@ def search(conn, query: str, results: str | Path | None = None, limit: int = 50)
             break
     return out
 
-def claim(conn, task_id: int, status: str) -> bool:
+def claim(conn, task_id: int, status: str, expected=None) -> bool:
     """Start work on a task, unless it was cancelled or edited away since it was picked."""
-    cur = conn.execute("UPDATE tasks SET status=?, updated_at=? WHERE id=? AND status='queued'",
-                       (status, iso(), task_id))
+    guard, values = "", []
+    if expected is not None:
+        for col in ("prompt", "criteria", "tier", "priority", "run_after", "push_target"):
+            guard += f" AND {col} IS ?"
+            values.append(expected[col])
+    cur = conn.execute("UPDATE tasks SET status=?, updated_at=? WHERE id=? AND status='queued'" + guard,
+                       (status, iso(), task_id, *values))
     conn.commit()
     return cur.rowcount == 1
 
@@ -281,6 +297,13 @@ def task_usd(conn, task_id: int) -> float:
 def usd_since(conn, backend: str, since: str) -> float:
     return conn.execute("SELECT COALESCE(SUM(usd),0) FROM spend WHERE backend=? AND ts>=?",
                         (backend, since)).fetchone()[0]
+
+def trial_available(conn, backend: str, limit: int, task_id: int) -> bool:
+    """One first attempt per task. Use a distinct backend name for each new trial."""
+    used, seen = conn.execute(
+        "SELECT count(DISTINCT task_id), count(CASE WHEN task_id=? THEN 1 END) "
+        "FROM spend WHERE backend=? AND role='execute'", (task_id, backend)).fetchone()
+    return not seen and used < limit
 
 def runs_since(conn, backend: str, since: str) -> int:
     return conn.execute("SELECT COUNT(*) FROM spend WHERE backend=? AND ts>=?",

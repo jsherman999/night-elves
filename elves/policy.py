@@ -116,6 +116,9 @@ def route(task, cfg: dict, state: State, ok) -> Route | None:
         return None
     if kinds & attachments.VISUAL:  # images or PDFs: Claude, or a local vision model
         vision = r.get("local_vision")
+        backup = r.get("vision_fallback")
+        if backup and ok(backup) and (task["attempts"] or not vision or not ok(vision)):
+            vision = backup
         vision = vision if vision and ok(vision) and attachments.local_can_see(fs) else None
         if task["tier"] == "local":
             return Route(None, vision, None) if vision else None
@@ -137,10 +140,13 @@ def route(task, cfg: dict, state: State, ok) -> Route | None:
     if not local:
         return Route(None, frontier, None) if frontier else None
     rev = r.get("local_review") or local  # so local answers are checked in conserve mode too
-    rev = rev if ok(rev) else None
+    rev = rev if ok(rev) else local
     if state.mode == "conserve":
         return Route(None, local, second or rev)
     return Route(frontier, local, frontier or second or rev)
+
+def is_local_agent(cfg, name):
+    return bool(name) and name in (cfg["roles"].get("local_agent"), cfg["roles"].get("local_agent_trial"))
 
 def agent_route(task, cfg: dict, ok) -> Route | None:
     """The local agent (when roles.local_agent names one) goes first, like the local model for

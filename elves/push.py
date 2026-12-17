@@ -3,7 +3,7 @@
 The sandbox has no GitHub credentials, and must not: a token there could be used for anything.
 Instead an agent commits in the repository it cloned into its workspace and ends its reply with
 `PUSH: <folder> <branch>`. Once its check has passed, night-elves pushes that branch from the
-host, but only when the task itself asked for a push and the repository's origin is on GitHub
+host, but only for an explicit per-task target and when the repository's origin is on GitHub
 under an owner listed in [push].owners. Pushes are never forced.
 
 Git is never run on the host inside the agent's repository, whose config and hooks the agent
@@ -16,22 +16,34 @@ from pathlib import Path
 from . import verify
 
 PUSH_RE = re.compile(r"^[\s>*_#`-]*PUSH[*_]*\s*:[*_`]*\s*(\S+)\s+(\S+?)[`*_]*\s*$", re.I | re.M)
-ASKS = re.compile(r"\bpush(?:es|ed|ing)?\b", re.I)
+TARGET = re.compile(r"([A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9._-]*)@([A-Za-z0-9_][A-Za-z0-9._/-]*)")
 GITHUB = re.compile(r"^(?:https://(?:[^@/]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
                     r"([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$")
-NOTE = ("This task asks for a push. The sandbox has no GitHub credentials, so don't try to push "
+NOTE = ("The owner authorized one GitHub push to {target} (owner/repo@branch). "
+        "The sandbox has no GitHub credentials, so don't try to push "
         "or look for tokens. Clone the repository into the workspace with `git clone "
         "--separate-git-dir=<folder>.gitdir <url> <folder>` (the sandbox blocks writes under a "
         "`.git` folder, so a plain clone fails), commit your changes in that "
-        "clone on the branch the task wants (the repository's default branch if it doesn't say), "
+        "clone on the authorized branch, "
         "and put a line `PUSH: <clone folder> <branch>` just before the STATUS line. Once your "
         "check passes, night-elves pushes that branch to the clone's GitHub origin from outside "
         "the sandbox. The push is never forced, so build on the remote branch, not beside it.")
 GIT_TIMEOUT = 600
 DEST = "https://github.com/{owner}/{name}.git"  # where a push goes (tests point it elsewhere)
 
-def asked(prompt: str) -> bool:
-    return bool(ASKS.search(prompt))
+def validate(target: str | None, tier: str) -> str | None:
+    if not target:
+        return None
+    if not isinstance(target, str) or not (m := TARGET.fullmatch(target.strip())):
+        raise ValueError("GitHub push requires owner/repo@branch")
+    if tier != "agent":
+        raise ValueError("Choose the agent tier to authorize a GitHub push")
+    repo, branch = m.groups()
+    if repo.lower().endswith(".git") or ".." in branch or any(
+            not part or part.startswith(".") or part.endswith((".", ".lock"))
+            for part in branch.split("/")):
+        raise ValueError("Invalid repository or branch in push target")
+    return m.group()
 
 def requests(answer: str) -> list[tuple[str, str]]:
     tail = "\n".join(answer.strip().splitlines()[-40:])
@@ -63,7 +75,7 @@ def _config(repo: Path, root: Path) -> Path | None:
         return None
     return dot / "config"
 
-def _one(cfg, work: Path, folder: str, branch: str, env: dict) -> str:
+def _one(cfg, work: Path, folder: str, branch: str, env: dict, target: str) -> str:
     owners = {o.lower() for o in cfg["push"]["owners"]}
     root = work.resolve()
     repo = (work / folder).resolve()
@@ -80,6 +92,9 @@ def _one(cfg, work: Path, folder: str, branch: str, env: dict) -> str:
     if not m:
         return f"`{folder}`'s origin ({url or 'none'}) is not a GitHub repository; not pushed."
     owner, name = m.groups()
+    wanted, ref = target.split("@")
+    if wanted.lower() != f"{owner}/{name}".lower() or branch != ref:
+        return "Repository or branch does not match the authorized target. Nothing was pushed."
     if owner.lower() not in owners:
         return (f"{owner}/{name} is not under an owner in [push].owners "
                 f"({', '.join(sorted(owners)) or 'none'}); not pushed.")
@@ -112,14 +127,16 @@ def _one(cfg, work: Path, folder: str, branch: str, env: dict) -> str:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-def run(cfg, work: Path, prompt: str, answer: str, env: dict) -> str:
+def run(cfg, work: Path, target: str | None, answer: str, env: dict) -> str:
     """Push what the agent asked for. Returns a Markdown note for the result ("" if none)."""
     reqs = requests(answer)
     if not reqs:
         return ("The task asked for a push, but the agent's reply had no PUSH line, so nothing "
-                "was pushed." if asked(prompt) else "")
-    if not asked(prompt):
-        return "The agent asked for a push, but the task didn't, so nothing was pushed."
+                "was pushed." if target else "")
+    if not target or not TARGET.fullmatch(target):
+        return "No explicit push target was authorized, so nothing was pushed."
+    if len(reqs) != 1:
+        return "Expected one PUSH line. Nothing was pushed."
     if not cfg["push"]["owners"]:
         return "Pushes are off ([push].owners is empty in config.toml), so nothing was pushed."
-    return "\n\n".join(_one(cfg, work, f, b, env) for f, b in reqs[:5])
+    return _one(cfg, work, *reqs[0], env, target)

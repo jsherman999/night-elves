@@ -196,7 +196,7 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
         return f"#{tid} will start within a minute"
     if action != "save":
         raise ValueError(f"unknown action {action!r}")
-    fields = {k: d[k] for k in ("prompt", "tier", "priority", "criteria") if k in d}
+    fields = {k: d[k] for k in ("prompt", "tier", "priority", "criteria", "push_target") if k in d}
     if "priority" in fields:
         try:
             fields["priority"] = int(fields["priority"])
@@ -210,7 +210,7 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
     return f"Saved #{tid}"
 
 def task_json(t) -> dict:
-    d = {k: t[k] for k in t.keys() if k != "images"}
+    d = {k: t[k] for k in t.keys() if k not in ("images", "pending_review")}
     return {**d, "files": attachments.files(t)}
 
 def make_handler(cfg: dict, token: str):
@@ -450,7 +450,7 @@ def make_handler(cfg: dict, token: str):
                         after = run_after(d.get("at") or at)
                         kw = dict(source="web", tier=tier, run_after=after,
                                   priority=int(d.get("priority") or priority),
-                                  criteria=str(d.get("criteria") or ""))
+                                  criteria=str(d.get("criteria") or ""), push_target=d.get("push_target"))
                         tid, nfiles = queue(cfg, conn, text, staged, refs, **kw)
                     except (ValueError, OSError) as e:
                         if self._wants_json():

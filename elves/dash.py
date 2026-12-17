@@ -27,7 +27,10 @@ ROLE_TEXT = {
     "agent": "the agent for hard agent tasks and ones the local agent failed",
     "local_vision": "reads images and PDFs on this Mac",
     "local_review": "reviews local answers when no other reviewer is free",
-    "local_agent": "tries agent tasks first",
+    "local_agent": "handles ordinary agent tasks and retries after a local trial",
+    "local_agent_trial": "tries the first turn of eligible local agent tasks",
+    "local_research_trial": "reads sources and writes local research reports",
+    "vision_fallback": "reads images and PDFs if the primary vision model fails",
     "agent_review": "reads the local agent's work before it is accepted",
     "agent_handoff": "leaves the next run a note when the local agent stops unfinished",
     "agent_plan": "plans the local agent's work",
@@ -150,7 +153,10 @@ def services(cfg: dict) -> list[tuple[str, str, bool]]:
         if not c.get("enabled", True):
             continue
         if c.get("type") == "openai_compat" and c.get("base_url"):
-            todo.append(("models", "local model server", c["base_url"].rstrip("/") + "/models"))
+            todo.append((c.get("service_name", "models"), "local model server",
+                         c["base_url"].rstrip("/") + "/models"))
+        if c.get("type") == "command" and c.get("service_url"):
+            todo.append((c.get("service_name", name), "local agent model", c["service_url"]))
         if c.get("search_url"):
             todo.append(("search", "SearXNG", c["search_url"].rstrip("/") + "/"))
         if c.get("reader_url"):
@@ -261,6 +267,14 @@ def gather(cfg: dict, conn, now: datetime | None = None, ping=True) -> dict:
             ok = on and policy.available(n, cfg, conn, state, today, now)
             row["state"] = "ready" if ok else "off" if not on else "waiting"
             lim = []
+            if c.get("trial_tasks"):
+                used = conn.execute("SELECT count(DISTINCT task_id) FROM spend "
+                                    "WHERE backend=? AND role='execute'", (n,)).fetchone()[0]
+                lim.append(f"{used} of {c['trial_tasks']} trial tasks")
+                if used >= c["trial_tasks"]:
+                    row["state"] = "off"
+            if c.get("stall_timeout"):
+                lim.append(f"{c['stall_timeout'] / 60:g} min stall limit")
             if c.get("window"):
                 lim.append(f"{c['window'][0]:02d}:00-{c['window'][1]:02d}:00")
             if c.get("type") == "command":

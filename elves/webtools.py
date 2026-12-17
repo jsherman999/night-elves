@@ -25,7 +25,7 @@ class Refused(ValueError):
 class NotText(Refused):
     """The URL is there, but it is a file (an archive, a PDF), not a page of text."""
 
-URL = re.compile(r"https?://[^\s<>\"'`\]\)\\|]+")
+URL = re.compile(r"https?://[^\s<>\"'`\]\)\\|【】]+")
 
 def urls_in(text: str) -> list[str]:
     """The http(s) URLs written in a text, in order, without trailing punctuation."""

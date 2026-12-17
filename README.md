@@ -356,7 +356,7 @@ code whatever code can check:
 2. **Search and pick.** night-elves runs the searches; the model chooses which
    results to open. Pages the task itself names are read first.
 3. **Read.** One page at a time, the model writes notes, each with a quote from
-   the page. A note whose quote isn't on the page is dropped. Links the model
+   the page. Each note needs a matching quote to be kept. Links the model
    wants to follow are followed only if they are on that page, and go ahead of
    the other results, so it can go a level deeper.
 4. **Write.** The model writes the result from the notes alone.
@@ -366,14 +366,15 @@ code whatever code can check:
    to be removed.
 6. **Check the claims.** In a call of its own, the model (or the backend named
    by `check_with`) compares the result with the notes; unsupported claims go
-   back to be corrected.
+   back to be corrected. The corrected answer is checked again. An unreadable
+   verdict, unresolved claims or dead or invented citations fail the attempt.
 
 If fewer than `min_pages` pages gave useful notes, the attempt fails ("research
 came up too thin") instead of producing a thin answer; on the `auto` tier two
 such failures escalate the task to Claude. Under each result is a research
 record written by night-elves, not the model: the searches, the pages notes
-came from, what couldn't be opened, where the cited links came from (any that
-survived as dead or made up are named), and what the claim check found.
+came from, what couldn't be opened, where the cited links came from and what
+the claim check found.
 
 Settings, on the backend, with their defaults:
 
@@ -638,16 +639,20 @@ stopped it. Add hosts a task needs to `allowedDomains`.
 
 ### Pushing to GitHub
 
-The sandbox has no GitHub credentials, and won't get any. When a task asks for a
-push, the agent is told to commit in its clone and end with
-`PUSH: <clone folder> <branch>`. (It clones with `--separate-git-dir`, because
-the sandbox blocks writes under a `.git` folder; the git directory has to be
-inside the workspace.) Once its check passes, night-elves pushes that
-branch from the host with your own git credentials, if:
+Authorize one destination using the agent tier and the optional **Authorize a GitHub push**
+field on the web form, the `push_target` JSON field, or the CLI.
 
-- the task's text asks for a push,
-- the clone's origin is on GitHub under an owner in `[push].owners`, and
-- the push is a fast-forward (it is never forced).
+```sh
+elf add -t agent --push-to owner/repo@feature/example 'Fix the tests and commit the change'
+```
+
+Prompt text and attachments cannot authorize a push. The clone must match the exact GitHub
+repository and branch and the owner must be in `[push].owners`. The agent commits in a
+workspace clone and supplies one `PUSH: <clone folder> <branch>` line. Night Elves
+requires a successful check and any configured review, consumes the permission, then
+attempts a fast-forward push from the host. A failed push is reported as a failed task.
+Changing the prompt, criteria or tier clears permission unless the edit includes a new
+target. A manual requeue always clears permission. The sandbox never receives credentials.
 
 Git is not run on the host inside the agent's clone, whose config and hooks the
 agent controls: the branch is bundled inside the check sandbox, fetched into a
@@ -683,8 +688,9 @@ The work is accepted only on `STATUS: DONE` and a check that exits 0. A missing
 STATUS line, `INCOMPLETE`, or a failing check counts as a failed attempt, and the
 next attempt is told why, including the end of the check's output. The task's
 `--done-when` text, if it has one, is in the agent's instructions too, and the
-check should test it. `CHECK: none` is accepted, for tasks that only gather
-information; the result says so.
+check should test it. Missing, duplicated, skipped or unstartable checks fail the
+attempt. A few obvious no-op commands such as `true` are rejected too. The reviewer
+still needs to decide whether the check proves the task requirements.
 
 The result file has a **Check** section with the command, its exit code and
 the end of its output. A rejected attempt's result is kept too, marked "not
@@ -734,12 +740,44 @@ So the layers are: the local agent does the work, the manager plans, checks
 and unsticks it, and after `escalate_after` failed attempts the task goes to
 Claude's agent as before.
 
-The manager never holds a task up. If it isn't set, is out of runs for the
-night, or fails, the task goes on as it would without one. After three
-failures in a row, or one call that runs out of time, the manager is left
-alone for the rest of the run. The same
-goes for the reviewer of a local answer: when it fails, the local reviewer
-reviews instead, and the task doesn't lose an attempt.
+Planning and handoff are optional. A configured review needs an explicit first-line
+PASS. A missing verdict triggers the next available reviewer. If nobody can review a
+local agent's checked work, the dispatcher saves it as unaccepted. The next attempt
+reruns the check and requests review again, without paying for another coding turn.
+Editing the task or requeueing it manually discards the saved reply.
+
+#### Local agent time limits and trials
+
+Set `stall_timeout` on the OpenCode command backend to stop an idle turn early.
+For example, 720 seconds allows 12 minutes without file changes or a new completed
+shell command. Repeating the same command and updating session caches do not reset
+the timer. A long silent command can hit this limit. The ordinary `timeout` still
+limits productive turns. An interrupted job keeps its workspace and yields to
+the queue. The nightly deadline also bounds agent execution. Verification and
+review can finish afterwards. A timed-out local agent that already printed a
+complete reply can be recovered only after a fresh successful check and manager
+approval. Tasks authorized for a push are excluded from this recovery.
+
+To run a limited trial, define a separate backend for each model and set its
+`trial_tasks` to a positive integer. Set `roles.local_agent_trial` to the name of
+a sandboxed command backend and/or `roles.local_research_trial` to the name of
+an OpenAI-compatible backend. The dashboard shows how many distinct tasks have
+used each trial, counted across restarts. Disabling a trial role returns work
+to the baseline. Use a new backend name for a fresh trial.
+
+The coding trial takes first attempts on local agent jobs whose prompts mention
+software or source files. Resumes, explicit pushes, high priorities already
+routed to a stronger agent and retries retain their usual path. Review and
+handoff settings apply to the trial agent too. If its command fails, other tasks
+get a turn before the baseline picks up the workspace.
+
+For optional research the trial model first decides if a search is needed.
+The usual local model writes plain answers and JSON. Only tasks that enter
+research execution count toward the trial. The trial model reads pages
+and writes from notes using the usual local search and browser settings.
+Its `check_with` selects a claim checker. The ordinary model can retry a failed
+trial using the same search session. Automatic web tasks still prefer Claude
+when available. A separate `vision_fallback` role can take image and PDF retries.
 
 #### More than one backend in a role
 
