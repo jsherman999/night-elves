@@ -1063,8 +1063,8 @@ class WorkflowTests(Base):
     def test_figures_name_the_configured_backends_and_fit_their_boxes(self):
         cfg = workflow.example()
         page = workflow.render(cfg)
-        for part in ("local (gpt-oss-120b)", "claude_api (claude-opus-5-5)", "claude_cli when the API",
-                     "local_agent (qwen3.8-27b)", "claude_agent (Claude Code)", "01:00-07:00, 3 runs a night",
+        for part in ("nano (mistral-5-nano)", "claude_api (claude-opus-5-5)", "claude_cli when the API",
+                     "nano_agent (mistral-5-nano)", "claude_agent (Claude Code)", "01:00-07:00, 3 runs a night",
                      "codex reads the workspace", "codex leaves a handoff note;", "STATUS: DONE?",
                      "Priority 1-3, or", "after 3 failed attempts", "When something goes wrong",
                      "tonight&#x27;s API allowance", "billed per token"):

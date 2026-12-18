@@ -139,7 +139,7 @@ class RoutingTests(Base):
         bench = runpy.run_path(str(root / "scripts" / "agent-bench.py"))
         for name, expected, port, ctx in (("inkling_trial", "inkling", 8766, 131072),
                                           ("qwen4_agent", "qwen4", 18946, 65536),
-                                          ("local_agent", "lmstudio", 1234, 131072)):
+                                          ("nano_agent", "studio-nano", 18947, 65536)):
             b = example["backends"][name]
             b["env"]["OPENCODE_CONFIG"] = str(oc)
             model = b["argv"][bench["model_index"](b["argv"])].split("/", 1)[1]

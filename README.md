@@ -5,12 +5,19 @@ message. Overnight, local models on the Mac Studio work through them. As the
 billing cycle runs out, leftover Claude API credit is spent on planning,
 review, and the hard tasks instead of expiring unused.
 
-Standard library only. Python 3.11 or newer.
+The default Studio profile runs locally. Mistral 5 Nano handles coding, answers,
+research and documents. Qwen4 routes tasks and checks claims. Inkling 2 Mini
+tries small edits with tests. [Install the stack](#install) or see the
+[model settings and results](#studio-model-settings).
+
+The queue itself uses the Python 3.11+ standard library. The agent tier also
+needs OpenCode v2 and the sandbox runtime. The diagrams and spending rules
+below show the Studio with optional hosted backends enabled.
 
 ## How it works
 
 ```
- CLI ──┐                          ┌─ local      (Ollama / LM Studio / MLX)
+ CLI ──┐                          ┌─ local      (Nano / Qwen4 / Inkling)
  web ──┼─► SQLite queue ─► nightly ┼─ claude_api (monthly API credit, metered)
  SMS ──┘                  run     ├─ claude_cli (`claude -p`, subscription limits)
                                   └─ codex      (`codex exec`, optional reviewer and
@@ -95,26 +102,68 @@ In every mode:
 
 ## Install
 
-```sh
-brew install python            # macOS ships an older Python
-git clone https://github.com/jsherman999/night-elves && cd night-elves
-brew install pipx && pipx ensurepath
-pipx install --editable .      # elf goes in ~/.local/bin; Homebrew Python refuses a plain pip install
-mkdir -p ~/.night-elves && cp config.example.toml ~/.night-elves/config.toml
-```
-
-Edit `~/.night-elves/config.toml`:
-
-1. Point `[backends.local]` at your model server and name the model.
-2. Set `budget.cycle_day` to the day your Claude plan renews.
-3. Set `price_in` and `price_out` for the Claude model from the current
-   pricing page. The values in the example file are placeholders.
-4. Put secrets in `~/.night-elves/env` and `chmod 600` it:
+On a 128 GB Apple Silicon Studio, first install the
+[local services](https://github.com/jsherman999/mac_studio_local_agent_setup#install-the-studio).
+From a clean macOS account with the Xcode command line tools installed, run
 
 ```sh
-export ANTHROPIC_API_KEY=...   # from the Console org linked to your Max plan
-export ELVES_TOKEN=...         # 16+ characters, for the web and SMS intake
+mkdir -p ~/src && cd ~/src
+git clone https://github.com/jsherman999/mac_studio_local_agent_setup.git
+cd mac_studio_local_agent_setup
+make prep
+make models search opencode
+cd ~/src
+git clone https://github.com/jsherman999/night-elves.git
+cd night-elves
+./scripts/setup-studio.sh --smoke --launchd
+export PATH="$HOME/.local/bin:$PATH"
+elf list
 ```
+
+The installer uses uv to install the editable queue with Python 3.12, installs
+`srt` if missing and creates the missing settings and sandbox files under
+`~/.night-elves`. It generates a random dashboard token in the private
+`~/.night-elves/env` file on first install. Open [the queue](http://127.0.0.1:8377/)
+on the Studio and sign in with that token. Enable the [LAN listener](#lan-dashboard-and-queue)
+separately if needed. The model services stay on loopback.
+
+- The installer checks the three model IDs and the active routing. `--smoke`
+  exercises a sandboxed Nano coding task in a temporary queue. It checks the
+  saved file and the actual provider recorded in the OpenCode session. It uses
+  no hosted reviewer, production queue, notification or push destination.
+- `--launchd` installs the web, due and nightly login agents for this checkout.
+  Omit it for manual runs. The installer keeps existing settings, credentials,
+  queues, jobs and plists. If a legacy model configuration fails validation,
+  merge the [new settings](#studio-model-settings) before running it again.
+- Without credentials the queue uses local backends, including for high
+  priorities. Agents must pass the workspace check. Hosted manager review
+  requires an explicit setup. Frontier-only jobs wait while those backends
+  are disabled. The optional Jev reader and browser tools need separate installs.
+
+### Enable supervised overnight work
+
+For the Studio's independent review policy, install and sign in to Codex,
+enable `[backends.codex]`, and set `agent_review = "codex"` and
+`agent_handoff = "codex"` under `[roles]`. Add Gemini as a second choice with
+`["codex", "gemini"]` after configuring its CLI and enabling its backend.
+Enable `cmd_review` if you have that stand-in. Configured review requires a PASS.
+
+To escalate high-priority jobs and retries to Claude Code, complete its login,
+enable `claude_agent` and optionally `claude_cli`, then follow
+[unattended sign-in](#unattended-worker-sign-in). Run `elf auth`. For paid API
+use, verify the budget, cycle day and prices, set `ANTHROPIC_API_KEY` in the
+private environment file and enable `claude_api`. Never put tokens in Git.
+Set `github.owner` for [repository tasks](#github-account-for-repository-tasks).
+After configuration changes restart the web service with
+`launchctl kickstart -k "gui/$(id -u)/com.nightelves.web"`.
+
+### Other local servers
+
+For a manual installation use `uv tool install --editable .` on Python 3.11+
+and copy `config.example.toml` to `~/.night-elves/config.toml`. Set each role
+to a backend your machine provides or clear the optional role. Match
+`opencode.example.json` and the sandbox files to the selected agents.
+The Studio install script specifically checks the three Studio services.
 
 ## Use
 
@@ -144,21 +193,17 @@ elf edit 4 -t agent -p 2 --at 01:30    # also --prompt, --done-when, --now, --to
 or cancelled); once a run picks a task up, it is left alone. `--now` means
 "within a minute" (the every-minute job below runs it, and sends the digest);
 `--tonight` drops a scheduled time so the 01:00 run takes it. Backend windows
-still apply, so an agent task set to run now during the day waits for 01:00.
+still apply. Local agents can run during the day. A task assigned to the overnight Claude agent waits for its window.
 
 Results land in `~/.night-elves/results/<id>.md`, with a `digest-<date>.txt`
 after each run.
 
 ### Nightly schedule
 
-```sh
-sed "s/YOU/$USER/g" launchd/com.nightelves.nightly.plist > ~/Library/LaunchAgents/com.nightelves.nightly.plist
-launchctl load ~/Library/LaunchAgents/com.nightelves.nightly.plist
-```
-
-It runs at 01:00 through `scripts/nightly.sh`, which loads the env file and
-wraps the run in `caffeinate` so the Mac stays awake. Adjust the clone path in
-the plist if the repo is not in `~/night-elves`.
+Run `./scripts/setup-studio.sh --launchd` once in your logged-in Mac session.
+The nightly agent launches `scripts/nightly.sh` at 01:00. It reads the private
+env file and wraps the queue in `caffeinate`. Keep the checkout in place.
+If you move it, update the absolute paths in the installed nightly and due plists.
 
 `caffeinate` only holds the Mac awake once the run has started. If the Mac
 sleeps, launchd runs the job when it next wakes, so either stop it sleeping on
@@ -178,13 +223,13 @@ A second launch agent, `launchd/com.nightelves.due.plist`, runs
 `elf run --due-only` every minute. It only picks up scheduled tasks whose time
 has come, and it is silent and sends no digest when there are none. If the
 nightly run is busy, it leaves the task to that run, which takes due tasks
-before anything else. Install it like the nightly plist.
+before anything else. The Studio installer includes this agent with `--launchd`.
 
 What "at" means:
 
 - It's "not before", accurate to about a minute when nothing else is running.
-- The backend's window still applies: an agent or `claude -p` task set for
-  2pm waits for the next 01:00-05:00 window. Local-model tasks run any time.
+- The backend's window still applies. Claude agent tasks wait for the 01:00–07:00
+  window and Claude text tasks for 01:00–05:00. Local models run at any hour.
 - A scheduled task that hits a backend error is retried 30 minutes later.
 - Nightly caps (API allowance, runs per night) count from local midnight, so
   daytime scheduled runs share the same day's allowance with the night run.
@@ -192,7 +237,8 @@ What "at" means:
 ### Web intake
 
 ```sh
-elf serve               # http://127.0.0.1:8377
+. ~/.night-elves/env
+elf serve               # manual start only, if the web LaunchAgent is off
 curl -H "Authorization: Bearer $ELVES_TOKEN" -H 'Content-Type: application/json' \
      -d '{"prompt":"...","priority":3,"tier":"auto"}' http://127.0.0.1:8377/tasks
 ```
@@ -383,7 +429,7 @@ Point its backend at a [SearXNG](https://docs.searxng.org/) instance with JSON
 output enabled:
 
 ```toml
-[backends.local]
+[backends.nano]
 search_url = "http://127.0.0.1:8888"
 ```
 
@@ -427,10 +473,10 @@ min_pages = 2        # fewer with useful notes is a failure
 page_chars = 12000   # of a page per reading call
 page_parts = 2       # reading calls per page (so 24,000 characters are read)
 max_probes = 12      # cited links tested for being there
-check_with = ""      # another backend to check the claims, e.g. "local_vision"
+check_with = "qwen4" # check local research claims against the notes
 
-[backends.local.extra]         # added to every request to this backend as it is
-reasoning_effort = "high"      # e.g. gpt-oss in LM Studio: low | medium | high
+[backends.nano.extra]         # added to every request to this backend as it is
+reasoning_effort = "low"       # already set on the Studio server
 ```
 
 A research task makes a dozen or more model calls and takes minutes, not
@@ -447,7 +493,7 @@ backend at a [Jev browser service](https://github.com/jsherman999/jev_local_web_
 and those pages are read in a real, headless Chrome instead:
 
 ```toml
-[backends.local]
+[backends.nano]
 reader_url = "http://127.0.0.1:8776"
 reader_pages = 4      # browser reads per task
 reader_timeout = 90   # seconds each
@@ -541,12 +587,10 @@ Each file gets a kind when it arrives, and the kind decides who can work on it:
 | pdf | up to 30 MB | Claude, or the local vision model up to 20 pages |
 | data | anything else, or text past the 200 KB budget | `agent` only |
 
-**Local vision.** The general local model may not see images (gpt-oss-120b
-doesn't). Name a second local backend with `vision = true` in
-`roles.local_vision` (see `config.example.toml`) and images, plus PDFs of up
-to 20 pages, go to it: `local` uses it, and `auto` uses it first, like the
-local model for text, moving to Claude after two failed attempts or for
-priority 1-3 tasks in the endgame. There is no planner or reviewer for these,
+**Local vision.** The `nano_vision` backend takes images and PDFs of up to
+20 pages. The Studio uses it first for `local` and `auto` tasks. Qwen4 is the
+local fallback. When enabled, Claude can take over an auto task after two
+failed attempts or for priority 1–3 tasks in the endgame. There is no planner or reviewer for these,
 since they couldn't see the images. Images go as data URLs in the OpenAI
 format; PDF pages are rendered to PNG by `elves/pdfpages.swift`, which is
 compiled with `swiftc` the first time a PDF arrives (macOS with the Xcode
@@ -667,9 +711,8 @@ the network. The classifier can also select this tier for an auto task.
 Two common options are
 
 - **The local agent** uses OpenCode inside the sandbox runtime. On the Studio,
-  Qwen4 tries routine coding jobs and Inkling 2 Mini tries small edits with
-  existing tests during separate pilots. Qwen3.8-27B handles precision work,
-  repairs and work outside the pilots. All three can run during the day.
+  Mistral 5 Nano takes routine coding, precision work and repairs. Inkling 2 Mini
+  tries qualifying small edits with tests. Both can run during the day.
 - **Claude Code** (`claude_agent`): takes a task after the local agent has
   failed it or run out of time on it twice (`escalate_after`), and takes priority 1-3 tasks
   (`hard_priority`) from the start. Without a local agent it takes them all.
@@ -702,7 +745,7 @@ so it can't `git init`; night-elves commits the workspace to git itself when
 the task finishes, leaving out caches, `node_modules`, `target` and venvs. It can only use the toolchains already installed
 (Node, Python via `uv`, Rust, Swift on the Studio), because it can't install
 Homebrew packages. `allowLocalBinding` also lets it reach other services on
-localhost, such as LM Studio's API.
+localhost, including the Nano endpoint.
 
 On the Studio, `sudo`, writes to the home folder, reads of `~/.ssh` and
 connections to unlisted hosts were all refused by the sandbox. A deny rule
@@ -846,11 +889,10 @@ that session would stop the same way. A backend's `new_session_on` lists text
 to look for in the last error (`["compaction"]` for the local agent); when it
 is there, the next run starts a new session in the same workspace.
 
-Give the local model as much context as the Mac has memory for, so that
-compaction is rare: load it in LM Studio with at least the `limit.context` in
-`opencode.json` (131072 in the example; `lms load <model> --context-length
-131072`). opencode trusts that number, and a model loaded with less fails
-part-way through long tasks.
+Match the provider's `limit.context` in `opencode.json` to the model server.
+Nano and Qwen4 use 65,536 tokens. Inkling uses 131,072. All three reserve
+a maximum of 16,384 output tokens per request. An oversized context setting
+can break an agent session part-way through a long task.
 
 ### A manager for the local agent
 
@@ -901,10 +943,10 @@ following order when a task qualifies for local agent work.
 
 | Request | Worker on the Studio |
 |---|---|
-| Audit GitHub Pages, parse a log, repair rejected work or work on regular expressions | Qwen3.8 via `local_agent` |
-| Fix a typo in label.py and run pytest | Inkling via `small_agent_trial`, then the routine pilot if unavailable |
-| Implement a Python command line or change an app | Qwen4 via `local_agent_trial` |
-| Other agent work, exhausted pilots or a failed check | Qwen3.8 via `local_agent` |
+| Audit GitHub Pages, parse a log, repair rejected work or work on regular expressions | Nano via `nano_agent` |
+| Fix a typo in label.py and run pytest | Inkling via `small_agent_trial`, then Nano when unavailable |
+| Implement a Python command line or change an app | Nano via `nano_agent` |
+| Other agent work, exhausted pilots or a failed check | Nano via `nano_agent` |
 
 The small pilot looks for both a narrow edit and a test command or suite
 in the request or acceptance criteria. It excludes attachments and changes
@@ -914,8 +956,8 @@ check and pass the configured review. A pending review resumes without spending
 another coding turn. Existing sessions, authorized pushes and high priorities
 stay outside the first-attempt pilots.
 
-A failed start or timeout on the small worker can hand the workspace to the
-routine pilot once. Rejected work and failed checks go to the baseline with
+If a routine pilot is enabled it can take over once after an Inkling timeout.
+On the Studio the baseline Nano worker takes over. Rejected work and failed checks go to the baseline with
 feedback. A handoff between models starts a new session in the same workspace.
 The usual combined limit on failed and timed-out local turns still applies,
 so two unsuccessful turns normally leave the task waiting for Claude Code.
@@ -940,70 +982,46 @@ model, including `vision_fallback`. File size and page limits still apply.
 
 #### Studio model settings
 
-The example includes optional backends for the Studio. Enable `qwen4`,
-`qwen4_research`, `qwen4_agent` and `inkling_trial` only after their services are running.
-Use the OpenCode providers in [opencode.example.json](opencode.example.json).
-Keep the sandbox, search and reader settings from your installation.
+[The template](config.example.toml) and [sandboxed OpenCode providers](opencode.example.json)
+use these local endpoints. The service installer in
+[mac_studio_local_agent_setup](https://github.com/jsherman999/mac_studio_local_agent_setup)
+pins the weights, launchers and server versions.
 
-| Backend | Service on loopback | Model ID | Job |
-|---|---|---|---|
-| `local` | LM Studio 1234 | `openai/gpt-oss-120b` | General answers, strict JSON and research claim checks |
-| `local_agent`, `local_vision` | LM Studio 1234 | `qwen3.8-27b` | Audits, parsers, repairs, exact PDF fields and retries |
-| `inkling_trial` | Inkling Metal 8766 | `inkling-2-mini-metal` | Small, tested edits through OpenCode |
-| `qwen4_agent` | llama.cpp 18946 | `qwen4-35b-a3b` | Routine coding through OpenCode |
-| `qwen4`, `qwen4_research` | llama.cpp 18946 | `qwen4-35b-a3b` | Classification, images, fallback review and research |
+| Backend | Port | Model | Job |
+|---|---:|---|---|
+| `nano` | 18947 | `mistral-5-nano` | General answers, strict JSON and research with SearXNG on 8888 |
+| `nano_vision` | 18947 | `mistral-5-nano` | Images, PDFs and exact fields without a web search |
+| `nano_agent` | 18947 | `studio-nano/mistral-5-nano` | Sandboxed coding, audits and repairs |
+| `qwen4` | 18946 | `qwen4-35b-a3b` | Classification, local review, claim checking and fallback for prose or vision |
+| `inkling_trial` | 8766 | `inkling/inkling-2-mini-metal` | Five distinct small edits with tests across restarts |
 
-Use `http://127.0.0.1:1234/v1` for both LM Studio backends, set their model
-IDs as above, and set `backends.local.search_url` to the SearXNG service.
-In the existing `[roles]` section, keep the manager and hosted backend choices
-and set these entries.
+On upgrade, back up the existing files privately. Copy the new Nano blocks,
+Qwen4 and Inkling settings and matching local role assignments into your
+existing configuration. Keep cloud, review, push, budget, LAN and login
+settings specific to your machine. Update both `nano_agent` and its `.env`
+section. Merge the three OpenCode providers and default model into
+`~/.night-elves/opencode.json`. Leave `local_agent_trial` and
+`local_research_trial` empty. Old rows retain their backend names. Finish
+pending manager reviews on the old worker before removing its definition.
+Run `./scripts/setup-studio.sh --smoke` and check the dashboard's workflow.
 
-```toml
-classifier = "qwen4"
-local_fallback = "qwen4"
-local_vision = "qwen4"
-precision_vision = "local_vision"
-vision_fallback = "local_vision"
-local_review = "qwen4"
-local_research_trial = "qwen4_research"
-local_agent = "local_agent"
-local_agent_trial = "qwen4_agent"
-small_agent_trial = "inkling_trial"
-```
+**Why Nano?** In the December 16–18 Studio trials, Nano completed every
+coding job in 25 minutes and passed all eight PDF questions. It matched
+Qwen3.8 on these checks and used 79% less total coding time. Qwen4 was the
+quicker classifier and reviewer.
 
-Each of the three pilots has its own five-task counter. Changing the role of
-`inkling_trial` preserves its existing count. The coding pilots return to
-Qwen3.8 when full. Local research returns to the primary local model. Qwen4
-keeps its classification, visual and fallback roles. OpenCode uses the provider prefix from
-the command, including for `scripts/agent-bench.py`. A fixed `--title` with
-`{task_id}` avoids an extra generation at session startup.
-
-**Why keep Qwen3.8?** It was the only model to deliver all six jobs in the
-December 17 Studio comparison. The short December 16 trial stopped after
-270 seconds. The longer run used the normal 30-minute worker limit,
-12-minute stall limit and 10-minute workspace check limit.
-
-| Model | Jobs delivered | Hidden checks | Median per job | PDF questions |
+| Model | Coding jobs | Hidden checks | Total coding time | PDF questions |
 |---|---:|---:|---:|---:|
-| Inkling 2 Mini | 2/6 | 52/57 | 2m 52s | Text only |
-| Qwen4 35B A3B, low reasoning | 5/6 | 56/57 | 7m 29s | 7/8 |
-| Qwen3.8 27B | 6/6 | 57/57 | 18m 30s | 8/8 |
+| Mistral 5 Nano Preview, low reasoning | 6/6 | 57/57 | 25m 07s | 8/8 |
+| Qwen4 35B A3B, low reasoning | 5/6 | 56/57 | 42m 53s | 7/8 |
+| Qwen3.8 27B, retired | 6/6 | 57/57 | 121m 28s | 8/8 |
+| Inkling 2 Mini | 2/6 | 52/57 | 32m 34s | Text only |
 
-Each model ran once per job in an isolated queue with the same fixtures,
-without manager review or automatic retries. The jobs were the three
-[agent benchmark](scripts/agent-bench.py) cases plus a Pages audit, a queue
-digest change and a scheduling repair. Two runs overlapped live work and
-were repeated before scoring. All 18 scored attempts passed their own
-workspace checks. A delivery also required every hidden test to pass.
-Inkling and Qwen4 both counted a cron message as an SSH login failure.
-Keep independent review enabled, especially for tasks that generate their
-own checks.
-
-Qwen4 finished the PDF questions in 58 seconds versus 179 for Qwen3.8.
-Its one miss was an extra array around correct values. Qwen4 remains the
-first choice for images and general PDFs. Qwen3.8 takes exact PDF extraction. The
-vision setting and OpenCode model are independent. These results describe
-a small sample on this Studio. The coding pilots measure real queue jobs separately.
+Each model had one scored attempt per job with a 30-minute worker limit,
+a 12-minute stall limit and a 10-minute verification limit. The comparisons
+used the same fixtures on different days. These results cover six tasks.
+The Studio's subsequent deployment check also passed all 10 URL-matching
+tests and independent Codex review.
 
 #### More than one backend in a role
 
@@ -1159,17 +1177,13 @@ is the brake. The task and what the model reads go to Google.
 
 ### Setting up the local agent
 
-On the Studio this needs opencode, LM Studio with the model loaded, and
-Anthropic's [sandbox runtime](https://www.npmjs.com/package/@anthropic-ai/sandbox-runtime):
+[The installer](#install) sets up OpenCode v2, Anthropic's
+[sandbox runtime](https://www.npmjs.com/package/@anthropic-ai/sandbox-runtime)
+and the `nano_agent` command. For manual setup, copy `srt-settings.example.json`
+and `opencode.example.json` to `~/.night-elves/`, removing `.example` from
+each filename. Set `roles.local_agent = "nano_agent"`.
 
-```sh
-npm i -g @anthropic-ai/sandbox-runtime          # the srt command
-cp srt-settings.example.json ~/.night-elves/srt-settings.json
-cp opencode.example.json ~/.night-elves/opencode.json
-```
-
-Then copy the `[backends.local_agent]` block from `config.example.toml` and set
-`roles.local_agent = "local_agent"`. `srt-settings.json` matches the sandbox in
+`srt-settings.json` matches the sandbox in
 `agent-settings.example.json`: writes only in the workspace (`"."`, as srt runs
 there), the same denied reads, and the same domain allowlist; keep the two in
 step. opencode runs with `--standalone`, so its tools run in srt with it rather
@@ -1179,7 +1193,7 @@ workspace by the backend's `env` table.
 
 ### Browsers
 
-Playwright's Chromium is installed for the agents to use
+For browser jobs, install Playwright's Chromium on the worker
 (`npx playwright@1.65.0 install chromium`, into `~/Library/Caches/ms-playwright`).
 Agents can't download a browser themselves, so their `notes` (added to their
 instructions) tell them to use that exact Playwright version, and to launch

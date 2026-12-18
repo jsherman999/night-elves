@@ -266,7 +266,8 @@ def agents(s: Setup) -> Fig:
         lines = ([f"Routine code · {s.model(trial) or trial[:18]}"] if trial else [])
         if small:
             lines.append(f"Tested edits · {s.model(small) or small[:16]}")
-        lines.append(f"Repairs · {s.model(la) or la[:14]}")
+        label = "Repairs" if trial else "Default"
+        lines.append(f"{label} · {s.model(la) or la[:14]}")
         if not trial and not small:
             lines = ["The local agent works on it", s.tag(la), s.hours(la)]
         f.box(450, 248, 280, 58, lines, s.kind(la))
@@ -416,18 +417,23 @@ def example() -> dict:
     with mock.patch.object(config, "find_config", return_value=None):
         cfg = config.load()
     cfg["backends"] = {
-        "local": {"type": "openai_compat", "model": "gpt-oss-120b"},
-        "local_vision": {"type": "openai_compat", "model": "qwen3.8-27b"},
+        "nano": {"type": "openai_compat", "model": "mistral-5-nano"},
+        "qwen4": {"type": "openai_compat", "model": "qwen4-35b-a3b"},
+        "inkling_trial": {"type": "command", "argv": ["opencode", "run", "-m",
+                                                       "inkling/inkling-2-mini-metal"]},
+        "nano_vision": {"type": "openai_compat", "model": "mistral-5-nano", "vision": True},
         "claude_api": {"type": "anthropic_api", "model": "claude-opus-5-5"},
         "claude_cli": {"type": "command", "argv": ["claude", "-p"], "window": [1, 5]},
         "claude_agent": {"type": "command", "argv": ["claude", "-p"], "window": [1, 7],
                          "max_runs_per_night": 3},
-        "local_agent": {"type": "command", "argv": ["srt", "--", "opencode", "run", "-m",
-                                                    "lmstudio/qwen3.8-27b"], "max_runs_per_night": 10},
+        "nano_agent": {"type": "command", "argv": ["srt", "--", "opencode", "run", "-m",
+                                                    "studio-nano/mistral-5-nano"], "max_runs_per_night": 10},
         "codex": {"type": "command", "argv": ["srt", "--", "codex", "exec"], "max_runs_per_night": 30},
     }
-    cfg["roles"].update(local_vision="local_vision", local_review="local_vision",
-                        local_agent="local_agent", agent_review="codex", agent_handoff="codex")
+    cfg["roles"].update(local="nano", classifier="qwen4", local_review="qwen4", local_fallback="qwen4",
+                        local_vision="nano_vision", precision_vision="nano_vision", vision_fallback="qwen4",
+                        small_agent_trial="inkling_trial",
+                        local_agent="nano_agent", agent_review="codex", agent_handoff="codex")
     return cfg
 
 if __name__ == "__main__":

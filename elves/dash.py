@@ -27,7 +27,7 @@ ROLE_TEXT = {
     "agent": "the agent for hard agent tasks and ones the local agent failed",
     "local_vision": "reads images and PDFs on this Mac",
     "local_review": "reviews local answers when no other reviewer is free",
-    "local_agent": "handles audits, parsers, rejected work and jobs outside the pilots",
+    "local_agent": "handles coding, audits, repairs and other local agent work",
     "local_agent_trial": "tries routine coding jobs and takes over if the small worker stalls",
     "small_agent_trial": "tries small edits with a named test or existing test suite",
     "local_research_trial": "reads sources and writes local research reports",

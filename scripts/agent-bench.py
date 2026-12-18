@@ -6,10 +6,10 @@ night-elves runs it (same command, sandbox, instructions and finish contract), e
 fresh workspace. A run is scored by tests the agent never sees, run in the check sandbox
 after the agent has exited. Models must already be loaded in the model server.
 
-  agent-bench.py qwen3.8-27b:131072 ornith-1.5-35b-a3b-mlx:131072   # model[:context]
+  agent-bench.py mistral-5-nano:65536   # model[:context]
   agent-bench.py inkling-2-mini-metal:131072 --backend inkling_trial --manager none
   agent-bench.py --reference        # score the built-in solutions: checks the tests themselves
-  agent-bench.py openai/gpt-oss-120b --manager codex --plan     # what a manager adds
+  agent-bench.py mistral-5-nano --manager codex --plan     # what a manager adds
 
 With --manager, each task goes through the dispatcher itself (check, retries, time limits),
 once for the model alone and once with that backend as its manager (roles.agent_review and

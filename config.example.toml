@@ -1,4 +1,5 @@
-# Copy to ~/.night-elves/config.toml (or ./config.toml) and edit.
+# Mac Studio profile. scripts/setup-studio.sh installs this and the sandbox files.
+# Starts locally. Enable hosted backends only after signing in (see README).
 
 [paths]
 db = "~/.night-elves/queue.db"
@@ -17,7 +18,7 @@ conserve_night_cap_usd = 2.0 # early-cycle ceiling (frontier-tier tasks and esca
 max_usd_per_task = 3.0       # API credit one task may use across all its calls; 0 = no limit
 
 [limits]
-local_on_login_failure = false # one reviewed local recovery per eligible agent job per night
+local_on_login_failure = true # one reviewed local recovery per eligible agent job per night
 max_attempts = 3             # then the task is marked failed
 escalate_after = 2           # failed (or, for agents, timed-out) local runs before Claude takes over
 max_minutes = 360            # stop starting new tasks after this long
@@ -26,31 +27,29 @@ check_timeout = 600          # seconds an agent's CHECK command may run when nig
 max_timeouts = 4             # agent runs a task may lose to the backend's timeout (each continues
                              # the last) before it is marked failed
 
-[backends.local]
+[backends.nano]
+service_name = "Mistral 5 Nano"
 type = "openai_compat"
-base_url = "http://localhost:11434/v1"   # Ollama; LM Studio is usually :1234/v1
-model = "your-local-model"
-max_tokens = 8192
+base_url = "http://127.0.0.1:18947/v1"
+model = "mistral-5-nano"
+max_tokens = 16384
 timeout = 3600
-# search_url = "http://127.0.0.1:8888"   # a SearXNG instance (JSON output on): tasks are then
-# max_pages = 10                         # researched on the web in stages (README, Local web
-# min_pages = 2                          # search); fewer useful pages than min_pages fails
-# reader_url = "http://127.0.0.1:8776"   # a Jev browser service, for pages the plain fetch
-# reader_pages = 4                       # can't read (JavaScript pages); at most this many a
-                                         # task. Its token goes in $ELVES_READER_TOKEN
-# [backends.local.extra]                 # added to each request as it is, e.g. for gpt-oss:
-# reasoning_effort = "high"
+search_url = "http://127.0.0.1:8888"     # local SearXNG with JSON enabled
+check_with = "qwen4"
+# reader_url = "http://127.0.0.1:8776"   # optional Jev browser service
+# reader_pages = 4
 
-[backends.local_vision]                  # optional: a local model that can see images, used
-type = "openai_compat"                    # for images and PDFs of up to 20 pages (as page
-base_url = "http://localhost:1234/v1"     # images) when roles.local_vision names it
-model = "your-vision-model"               # e.g. LM Studio's id for Qwen3.8-27B (MLX)
+[backends.nano_vision]                    # keep document requests separate from web search
+service_name = "Mistral 5 Nano"
+type = "openai_compat"
+base_url = "http://127.0.0.1:18947/v1"
+model = "mistral-5-nano"
 vision = true
-max_tokens = 16384                        # thinking models spend part of this reasoning
+max_tokens = 16384
 timeout = 3600
 
-[backends.qwen4]                         # optional llama.cpp service on the Studio
-enabled = false
+[backends.qwen4]
+enabled = true
 type = "openai_compat"
 service_name = "Qwen4"
 base_url = "http://127.0.0.1:18946/v1"
@@ -67,9 +66,10 @@ model = "qwen4-35b-a3b"
 max_tokens = 16384
 timeout = 600
 trial_tasks = 5
-check_with = "local"                     # the primary local backend also provides search_url
+check_with = "nano"                     # the primary local backend also provides search_url
 
 [backends.claude_api]
+enabled = false
 type = "anthropic_api"
 model = "claude-opus-5-5"
 api_key_env = "ANTHROPIC_API_KEY"        # key from the Console org linked to your plan
@@ -84,6 +84,7 @@ price_in = 4.0
 price_out = 20.0
 
 [backends.claude_cli]                     # Claude Code headless, on your subscription limits
+enabled = false
 type = "command"
 use_setup_token = true                   # elf auth --install-claude, otherwise the normal profile
 env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1"
@@ -96,6 +97,7 @@ timeout = 1800
 # SSH_AUTH_SOCK and GIT_ASKPASS. Setting env_unset replaces the full list.
 
 [backends.claude_agent]                   # agent tier only: Claude Code that may run commands
+enabled = false
 use_setup_token = true
 type = "command"                          # prompt goes on stdin; cwd is ~/.night-elves/work/<id>
 argv = ["claude", "-p", "--restricted", "--strict-mcp-config",
@@ -105,10 +107,10 @@ argv = ["claude", "-p", "--restricted", "--strict-mcp-config",
 output = "claude-json"                    # records its tokens and what they'd cost at API prices
 session_args = ["--session-id", "{session}"]   # first run: a session id night-elves keeps
 resume_args = ["--resume", "{session}"]        # later runs of the task continue that session
-window = [1, 5]
+window = [1, 7]
 max_runs_per_night = 3
 timeout = 5400                            # then the whole process group is killed
-# notes = "..."                           # added to the agent's instructions (see local_agent)
+# notes = "..."                           # added to the agent's instructions (see nano_agent)
 
 [backends.claude_agent.env]               # caches live in the workspace, the only writable place
 CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1"
@@ -119,22 +121,20 @@ npm_config_cache = "{cwd}/.cache/npm"
 CARGO_HOME = "{cwd}/.cache/cargo"
 XDG_CACHE_HOME = "{cwd}/.cache"
 
-[backends.local_agent]                    # agent tier, tried before Claude when roles.local_agent
+[backends.nano_agent]                    # agent tier, tried before Claude when roles.local_agent
 type = "command"                          # names it: opencode driving a local model, inside
 argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",  # Anthropic's sandbox
         "opencode", "run", "--standalone", "--auto", "--format", "json",  # runtime
-        "-m", "lmstudio/qwen3.8-27b"]
+        "-m", "studio-nano/mistral-5-nano"]
 output = "opencode-json"                  # records its token counts
 session_args = ["--session", "ses_{session_hex}", "--title", "Night Elves #{task_id}"]
 new_session_on = ["compaction"]           # an error with this text: don't continue that session
 max_runs_per_night = 10                   # no window: it runs any time, like the local model
 timeout = 1800                            # hard limit in seconds per local agent turn
 stall_timeout = 720                      # no file changes or new completed commands
-notes = """Playwright 1.65.0 and its Chromium are installed on this Mac. Use exactly that \
-version (npm i -D playwright@1.65.0): another would try to download a browser and fail. In this \
-sandbox Chromium only starts as chromium.launch({ args: ['--single-process'] })."""
+# notes = "List the optional tools actually installed on this worker."
 
-[backends.local_agent.env]                # opencode's config, sessions and caches
+[backends.nano_agent.env]                # opencode's config, sessions and caches
 OPENCODE_CONFIG = "~/.night-elves/opencode.json"   # copy of opencode.example.json
 XDG_CONFIG_HOME = "{cwd}/.cache/config"
 XDG_DATA_HOME = "{cwd}/.cache/data"       # sessions live here, so a retry can continue one
@@ -145,7 +145,7 @@ PIP_CACHE_DIR = "{cwd}/.cache/pip"
 npm_config_cache = "{cwd}/.cache/npm"
 CARGO_HOME = "{cwd}/.cache/cargo"
 
-[backends.qwen4_agent]                 # optional first coding turn, same sandbox as local_agent
+[backends.qwen4_agent]                 # optional first coding turn, same sandbox as nano_agent
 enabled = false
 type = "command"
 argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",
@@ -170,8 +170,8 @@ PIP_CACHE_DIR = "{cwd}/.cache/pip"
 npm_config_cache = "{cwd}/.cache/npm"
 CARGO_HOME = "{cwd}/.cache/cargo"
 
-[backends.inkling_trial]                 # optional small edits with existing tests
-enabled = false
+[backends.inkling_trial]                 # small edits with existing tests
+enabled = true
 type = "command"
 argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",
         "opencode", "run", "--standalone", "--auto", "--format", "json",
@@ -279,27 +279,26 @@ SSL_CERT_FILE = "/etc/ssl/cert.pem"       # in the sandbox Codex can't ask macOS
 [roles]                      # frontier_sub, agent, second_opinion, guide, stand_in and the agent_*
                              # roles also take a list, e.g. agent = ["claude_agent", "other"]:
                              # the first one that can run now does the job
-local = "local"
-local_fallback = ""          # "qwen4" for ordinary prose when the local writer fails
+local = "nano"
+classifier = "qwen4"
+local_fallback = "qwen4"       # prose only, never strict JSON
+local_review = "qwen4"
+local_vision = "nano_vision"
+precision_vision = "nano_vision"
+vision_fallback = "qwen4"
+local_agent = "nano_agent"
+small_agent_trial = "inkling_trial"
+local_agent_trial = ""         # leave the optional Qwen4 coding pilot off
+local_research_trial = ""      # Nano researches, Qwen4 checks claims
 frontier_api = "claude_api"
 frontier_sub = "claude_cli"
-second_opinion = "codex"
+second_opinion = ["codex", "gemini"]
 agent = "claude_agent"
-local_vision = ""            # "local_vision" to use the block above
-precision_vision = ""        # "local_vision" for exact PDF extraction
-vision_fallback = ""         # local model to use on an image or PDF retry
-local_research_trial = ""    # distinct openai_compat backend with trial_tasks = 5
-local_agent_trial = ""       # "qwen4_agent" for the routine coding pilot
-small_agent_trial = ""       # "inkling_trial" for small, tested edits only
-local_review = ""            # reviews local answers when no other reviewer is free; "" = local itself
-local_agent = ""             # "local_agent": agent tasks try it first (see Agent tier)
-agent_review = ""            # "codex": reads the local agent's work before it is accepted
-agent_handoff = ""           # "codex": leaves the next run a note when a local agent run stops
-agent_plan = ""              # "codex": writes the plan the local agent follows
-stand_in = ""                # "cmd_review": reviews and manages when the one named above (or
-                             # second_opinion) is out of runs, down, or fails
-classifier = ""              # sizes up auto tasks as agent / web / answer; "" = local, "off"
-guide = ""                   # writes a task's Guide / fix; "" = frontier_sub, else frontier_api
+agent_review = ""              # set to ["codex", "gemini"] after enabling managers
+agent_handoff = ""
+agent_plan = ""
+stand_in = "cmd_review"        # disabled until configured
+guide = ""
 
 [github]
 check_host_login = false      # check gh api user against owner in elf auth and the nightly digest
