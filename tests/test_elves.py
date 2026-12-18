@@ -695,6 +695,15 @@ class ScheduleTests(Base):
             with self.assertRaises(ValueError):
                 when.parse_at(bad, now)
 
+    def test_clock_requires_a_complete_suffix(self):
+        now = datetime(2026, 12, 17, 0, 45, tzinfo=timezone.utc)
+        self.assertEqual(when.parse_at(" 2 P.M. ", now), now.replace(hour=14, minute=0))
+        self.assertEqual(when.parse_at("2026-12-18T12:30a.m.", now),
+                         now.replace(day=18, hour=0, minute=30))
+        for bad in ("4p", "1:30 m", "1:15 a.m", "1:15pm.", "12:00.", "2026-12-18 7m"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                when.parse_at(bad, now)
+
     def test_scheduled_task_waits_and_due_run_ignores_the_rest(self):
         plain = db.add_task(self.conn, "plain")
         timed = db.add_task(self.conn, "timed", run_after="2026-11-05T02:00:00Z")
@@ -900,6 +909,14 @@ class MiscTests(Base):
         self.assertEqual(web.parse_inline("agent: from #9, #12 and #9 build"),
                          ("build", 5, "agent", None, [9, 12]))
         self.assertEqual(web.parse_inline("From the top, again"), ("From the top, again", 5, "auto", None, []))
+
+    def test_inline_time_preserves_prompt_words(self):
+        for prompt in ("a quick audit", "P vs NP summary", "M is the column to check"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(web.parse_inline("at 1:30 " + prompt),
+                                 (prompt, 5, "auto", "1:30", []))
+        self.assertEqual(web.parse_inline("At 2 p.m. CT, agent: count"),
+                         ("count", 5, "agent", "2 p.m.", []))
 
     def test_web_intake(self):
         self.cfg["paths"]["db"] = os.path.join(self.tmp, "q.db")

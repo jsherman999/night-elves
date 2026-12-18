@@ -3,7 +3,9 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
-CLOCK = r"(\d{1,2})(?::(\d{2}))?\s*([ap])?\.?m?\.?"
+# Inline prompts follow this pattern directly. Only consume a complete am/pm
+# suffix so the first word in "at 1:30 a quick audit" stays in the prompt.
+CLOCK = r"(\d{1,2})(?::(\d{2}))?(?:\s*([ap])(?:m|\.m\.))?"
 _TIME = re.compile(rf"^{CLOCK}$", re.I)
 _DATETIME = re.compile(rf"^(\d{{4}})-(\d{{2}})-(\d{{2}})[ T]{CLOCK}$", re.I)
 

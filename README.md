@@ -167,10 +167,12 @@ power (`sudo pmset -c sleep 0`) or wake it just before the run
 
 ### Scheduled tasks
 
-`--at` holds a task until a local time: `01:30`, `1:30am`, `2pm`, or
-`2026-11-20 07:05`. A bare time means its next occurrence. From the phone,
-start the prompt with `at 1:30am` (a colon or am/pm is needed, so "At 5
-companies…" is left alone), or send an `at` field to `/tasks`.
+`--at` holds a task until a local time such as `01:30`, `1:30am`, `2pm` or
+`2026-11-20 07:05`. A bare time means its next occurrence. Use a complete
+`am`, `pm`, `a.m.` or `p.m.` suffix for the 12-hour clock. From the phone,
+start the prompt with `at 1:30am` or send an `at` field to `/tasks`. Inline
+times need a colon or a complete suffix. In `at 1:30 a quick audit`, the
+prompt remains `a quick audit`.
 
 A second launch agent, `launchd/com.nightelves.due.plist`, runs
 `elf run --due-only` every minute. It only picks up scheduled tasks whose time
@@ -894,19 +896,32 @@ continue after its research trial. OpenCode uses the provider prefix from
 the command, including for `scripts/agent-bench.py`. A fixed `--title` with
 `{task_id}` avoids an extra generation at session startup.
 
-**Why keep Qwen3.8?** In the Studio's December 16 OpenCode trial, a job
-needed a completion status, a successful workspace check and all hidden
-tests within 270 seconds. Inkling finished 2 of 3 jobs. Qwen4 finished 1 of 3
-with low reasoning and 0 of 3 with reasoning off, even though the latter
-passed 31 of 32 hidden checks. Qwen3.8 timed out on its single case. This
-small trial leaves the longer coding jobs undecided. The existing OpenCode
-backend remains available for retries while Inkling gets first attempts.
+**Why keep Qwen3.8?** It was the only model to deliver all six jobs in the
+December 17 Studio comparison. The short December 16 trial stopped after
+270 seconds. The longer run used the normal 30-minute worker limit,
+12-minute stall limit and 10-minute workspace check limit.
 
-Qwen4 with low reasoning routed 12 of 12 tasks correctly and returned the
-right review verdict 18 of 18 times. Both Qwen models answered all four PDF
-questions correctly. Qwen4 took 26 seconds in total versus 70 for Qwen3.8.
-That supports using Qwen4 first for those roles and retaining Qwen3.8 for
-visual retries. The vision setting and the OpenCode model are independent.
+| Model | Jobs delivered | Hidden checks | Median per job | PDF questions |
+|---|---:|---:|---:|---:|
+| Inkling 2 Mini | 2/6 | 52/57 | 2m 52s | Text only |
+| Qwen4 35B A3B, low reasoning | 5/6 | 56/57 | 7m 29s | 7/8 |
+| Qwen3.8 27B | 6/6 | 57/57 | 18m 30s | 8/8 |
+
+Each model ran once per job in an isolated queue with the same fixtures,
+without manager review or automatic retries. The jobs were the three
+[agent benchmark](scripts/agent-bench.py) cases plus a Pages audit, a queue
+digest change and a scheduling repair. Two runs overlapped live work and
+were repeated before scoring. All 18 scored attempts passed their own
+workspace checks. A delivery also required every hidden test to pass.
+Inkling and Qwen4 both counted a cron message as an SSH login failure.
+Keep independent review enabled, especially for tasks that generate their
+own checks.
+
+Qwen4 finished the PDF questions in 58 seconds versus 179 for Qwen3.8.
+Its one miss was an extra array around correct values. Qwen4 remains the
+first choice for images and PDFs, with Qwen3.8 available for retries. The
+vision setting and OpenCode model are independent. These results describe
+a small sample on this Studio. The model settings above are unchanged.
 
 #### More than one backend in a role
 
