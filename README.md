@@ -667,8 +667,9 @@ the network. The classifier can also select this tier for an auto task.
 Two common options are
 
 - **The local agent** uses OpenCode inside the sandbox runtime. On the Studio,
-  Inkling 2 Mini takes eligible first turns during the trial and Qwen3.8-27B
-  handles ordinary local turns and retries. Both can run during the day.
+  Qwen4 tries routine coding jobs and Inkling 2 Mini tries small edits with
+  existing tests during separate pilots. Qwen3.8-27B handles precision work,
+  repairs and work outside the pilots. All three can run during the day.
 - **Claude Code** (`claude_agent`): takes a task after the local agent has
   failed it or run out of time on it twice (`escalate_after`), and takes priority 1-3 tasks
   (`hard_priority`) from the start. Without a local agent it takes them all.
@@ -848,11 +849,29 @@ an OpenAI-compatible backend. The dashboard shows how many distinct tasks have
 used each trial, counted across restarts. Disabling a trial role returns work
 to the baseline. Use a new backend name for a fresh trial.
 
-The coding trial takes first attempts on local agent jobs whose prompts mention
-software or source files. Resumes, explicit pushes, high priorities already
-routed to a stronger agent and retries retain their usual path. Review and
-handoff settings apply to the trial agent too. If its command fails, other tasks
-get a turn before the baseline picks up the workspace.
+The dispatcher looks at the request and its acceptance criteria. It uses the
+following order when a task qualifies for local agent work.
+
+| Request | Worker on the Studio |
+|---|---|
+| Audit GitHub Pages, parse a log, repair rejected work or work on regular expressions | Qwen3.8 via `local_agent` |
+| Fix a typo in label.py and run pytest | Inkling via `small_agent_trial`, then the routine pilot if unavailable |
+| Implement a Python command line or change an app | Qwen4 via `local_agent_trial` |
+| Other agent work, exhausted pilots or a failed check | Qwen3.8 via `local_agent` |
+
+The small pilot looks for both a narrow edit and a test command or suite
+in the request or acceptance criteria. It excludes attachments and changes
+mentioning risks such as credentials, permissions, migrations and deployment.
+These are text heuristics. Every local worker still has to supply a working
+check and pass the configured review. A pending review resumes without spending
+another coding turn. Existing sessions, authorized pushes and high priorities
+stay outside the first-attempt pilots.
+
+A failed start or timeout on the small worker can hand the workspace to the
+routine pilot once. Rejected work and failed checks go to the baseline with
+feedback. A handoff between models starts a new session in the same workspace.
+The usual combined limit on failed and timed-out local turns still applies,
+so two unsuccessful turns normally leave the task waiting for Claude Code.
 
 For optional research the trial model first decides if a search is needed.
 The usual local model writes plain answers and JSON. Only tasks that enter
@@ -860,20 +879,31 @@ research execution count toward the trial. The trial model reads pages
 and writes from notes using the usual local search and browser settings.
 Its `check_with` selects a claim checker. The ordinary model can retry a failed
 trial using the same search session. Automatic web tasks still prefer Claude
-when available. A separate `vision_fallback` role can take image and PDF retries.
+when available. For ordinary prose, `local_fallback` can take over if generation
+fails. Requests for strict JSON stay on the main text path. Explicit instructions
+like “return only a JSON object” trigger a syntax and top-level shape check.
+An array requested as strings must be flat and contain strings. Invalid answers
+go back with specific feedback under the usual retry limits. This is a format
+check and cannot verify individual values or an arbitrary JSON schema.
+
+For local vision, `precision_vision` takes PDF requests for exact fields, OCR,
+verbatim transcription or structured output such as JSON and CSV. Other PDFs
+and images use `local_vision`. On retry Night Elves prefers a different available
+model, including `vision_fallback`. File size and page limits still apply.
 
 #### Studio model settings
 
 The example includes optional backends for the Studio. Enable `qwen4`,
-`qwen4_research` and `inkling_trial` only after their services are running.
+`qwen4_research`, `qwen4_agent` and `inkling_trial` only after their services are running.
 Use the OpenCode providers in [opencode.example.json](opencode.example.json).
 Keep the sandbox, search and reader settings from your installation.
 
 | Backend | Service on loopback | Model ID | Job |
 |---|---|---|---|
-| `local` | LM Studio 1234 | `openai/gpt-oss-120b` | General answers and research claim checks |
-| `local_agent`, `local_vision` | LM Studio 1234 | `qwen3.8-27b` | Local coding baseline and visual retries |
-| `inkling_trial` | Inkling Metal 8766 | `inkling-2-mini-metal` | First coding turns through OpenCode |
+| `local` | LM Studio 1234 | `openai/gpt-oss-120b` | General answers, strict JSON and research claim checks |
+| `local_agent`, `local_vision` | LM Studio 1234 | `qwen3.8-27b` | Audits, parsers, repairs, exact PDF fields and retries |
+| `inkling_trial` | Inkling Metal 8766 | `inkling-2-mini-metal` | Small, tested edits through OpenCode |
+| `qwen4_agent` | llama.cpp 18946 | `qwen4-35b-a3b` | Routine coding through OpenCode |
 | `qwen4`, `qwen4_research` | llama.cpp 18946 | `qwen4-35b-a3b` | Classification, images, fallback review and research |
 
 Use `http://127.0.0.1:1234/v1` for both LM Studio backends, set their model
@@ -883,16 +913,21 @@ and set these entries.
 
 ```toml
 classifier = "qwen4"
+local_fallback = "qwen4"
 local_vision = "qwen4"
+precision_vision = "local_vision"
 vision_fallback = "local_vision"
 local_review = "qwen4"
 local_research_trial = "qwen4_research"
 local_agent = "local_agent"
-local_agent_trial = "inkling_trial"
+local_agent_trial = "qwen4_agent"
+small_agent_trial = "inkling_trial"
 ```
 
-The two five-task trials have separate counters. Qwen4's ordinary roles
-continue after its research trial. OpenCode uses the provider prefix from
+Each of the three pilots has its own five-task counter. Changing the role of
+`inkling_trial` preserves its existing count. The coding pilots return to
+Qwen3.8 when full. Local research returns to the primary local model. Qwen4
+keeps its classification, visual and fallback roles. OpenCode uses the provider prefix from
 the command, including for `scripts/agent-bench.py`. A fixed `--title` with
 `{task_id}` avoids an extra generation at session startup.
 
@@ -919,9 +954,9 @@ own checks.
 
 Qwen4 finished the PDF questions in 58 seconds versus 179 for Qwen3.8.
 Its one miss was an extra array around correct values. Qwen4 remains the
-first choice for images and PDFs, with Qwen3.8 available for retries. The
+first choice for images and general PDFs. Qwen3.8 takes exact PDF extraction. The
 vision setting and OpenCode model are independent. These results describe
-a small sample on this Studio. The model settings above are unchanged.
+a small sample on this Studio. The coding pilots measure real queue jobs separately.
 
 #### More than one backend in a role
 

@@ -1,6 +1,17 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "providers": {
+    "qwen4": {
+      "name": "Qwen4 local",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:18946/v1" },
+      "models": {
+        "qwen4-35b-a3b": {
+          "name": "Qwen4 35B A3B",
+          "limit": { "context": 65536, "output": 16384 }
+        }
+      }
+    },
     "inkling": {
       "name": "Inkling Metal",
       "package": "@opencode/ai/providers/openai-compatible",

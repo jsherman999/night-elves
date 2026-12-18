@@ -604,7 +604,7 @@ def pipeline(cfg, name, c, manager, roles, task, root: Path, attempts: int) -> d
     if roles:
         cfg["backends"][manager] = {**cfg_backend(manager), "max_runs_per_night": 999,
                                     "window": None}
-    cfg["roles"].update({"local_agent": name, "local_agent_trial": "", "agent": "",
+    cfg["roles"].update({"local_agent": name, "local_agent_trial": "", "small_agent_trial": "", "agent": "",
                          "classifier": "off", "agent_plan": "",
                          "agent_review": "", "agent_handoff": "", **{r: manager for r in roles}})
     cfg["limits"]["max_attempts"] = attempts

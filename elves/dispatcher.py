@@ -98,11 +98,6 @@ CLASSIFY_SYS = (
 NEEDS = re.compile(r"\b(AGENT|TOOLS?|WEB|SEARCH|ANSWER)\b")
 NEEDS_MAP = {"TOOL": "agent", "TOOLS": "agent", "SEARCH": "web"}
 GITHUB_TASK = re.compile(r"\b(github|gh-pages|repos?|repositor(?:y|ies)|readme|git)\b", re.I)
-CODE_TASK = re.compile(
-    r"\b(?:code|coding|codebase|script|program|package|app|software|command.line|cli|api|"
-    r"repository|repo|github|bug|debug|unit tests?|test suite|refactor|python\d*|javascript|"
-    r"typescript|rust|swift|website|web app|html|css|sql)\b|"
-    r"\.(?:py|js|ts|jsx|tsx|sh|go|rs|java|swift|cpp|rb|c|h)\b", re.I)
 CONTINUE = ("This continues your earlier work on the task below, in the same workspace; your "
             "files from before are still there.")
 NOT_ACCEPTED = "not accepted: "  # starts last_error when feedback holds the reason
@@ -266,7 +261,9 @@ class Night:
 
     def _trial(self, task, role):
         name = self.cfg["roles"].get(role)
-        if (not name or task["attempts"] or task["timeouts"] or not self.ok(name)):
+        if not name or not self.ok(name):
+            return None
+        if role == "local_research_trial" and (task["attempts"] or task["timeouts"]):
             return None
         limit = self.cfg["backends"][name]["trial_tasks"]
         return name if db.trial_available(self.conn, name, limit, task["id"]) else None
@@ -280,12 +277,7 @@ class Night:
                 return policy.Route(None, task["backend"], None)
             return None
         state = self.state()
-        r = policy.route(task, self.cfg, state, lambda name: self.ok(name, state))
-        if r and task["tier"] == "agent" and r.executor == self.cfg["roles"]["local_agent"]:
-            # Only first attempts that would otherwise use the local agent are eligible.
-            if not task["session"] and not task["push_target"] and CODE_TASK.search(task["prompt"]):
-                r.executor = self._trial(task, "local_agent_trial") or r.executor
-        return r
+        return policy.route(task, self.cfg, state, lambda name: self.ok(name, state), self._trial)
 
     def process(self, task) -> str:
         """Returns the task's new status, or 'skipped' if nothing can take it tonight."""
@@ -384,9 +376,16 @@ class Night:
             if policy.local_search(self.cfg, r.executor):
                 answer, r.executor = self._research(task, r.executor, prompt, send)
                 db.update(self.conn, tid, backend=r.executor)
+                body = answer.partition(research.RECORD_HEADING)[0]
+            elif r.executor == self.cfg["roles"]["local"] and not send and task["needs"] != "web":
+                answer, r.executor = self._plain(task, r.executor, prompt)
+                body = answer
             else:
                 answer = self.call(r.executor, tid, "execute", prompt, EXEC_SYS,
                                    cwd=str(cwd) if cwd else None, files=send)
+                body = answer
+            if error := verify.json_error(policy.request_text(task), body):
+                return self._retry(task, error=NOT_ACCEPTED + error, feedback=error)
             review, reviewer = self._review(task, r, crit, answer)
             if review and not passed(review):
                 return self._retry(task, feedback=review,
@@ -410,9 +409,9 @@ class Night:
             # One error attempt per run, so an outage can't use up every attempt in seconds.
             # Rejections (reviewer, agent check) retry straight away, carrying the feedback.
             # Scheduled tasks are also picked up by the every-minute job, so push them back.
-            if work and r.executor == self.cfg["roles"].get("local_agent_trial") and not \
+            if work and policy.is_trial_agent(self.cfg, r.executor) and not \
                     db.get(self.conn, tid)["pending_review"]:
-                # Give the remaining queue a turn, then use the baseline in the same run.
+                # Give the remaining queue a turn, then hand off in the same run.
                 self.again.add(tid)
                 return self._retry(task, error=str(e))
             self.held.add(tid)
@@ -432,7 +431,7 @@ class Night:
         roles, tid = self.cfg["roles"], task["id"]
         spare = roles.get("local_review") or roles["local"]
         after = (*policy.names(self.cfg, "second_opinion"),
-                 *policy.names(self.cfg, "stand_in"), spare)
+                 *policy.names(self.cfg, "stand_in"), spare, roles["local"])
         names = [n for n in dict.fromkeys((r.reviewer, *after)) if n and self.ok(n)]
         done_when = f"\n\nDone when:\n{crit}" if crit else ""
         prompt = f"Task:\n{self._brief(task)}{done_when}\n\nResult:\n{answer}"
@@ -540,6 +539,19 @@ class Night:
         return ("Someone with more experience read your workspace after that run stopped, and "
                 f"left you this note:\n{note}") if note else ""
 
+    def _plain(self, task, executor, prompt) -> tuple[str, str]:
+        """Only switch writers for ordinary text, after any search decision."""
+        tid = task["id"]
+        try:
+            return self.call(executor, tid, "execute", prompt, EXEC_SYS), executor
+        except BackendError:
+            other = policy.prose_fallback(task, self.cfg["roles"], self.ok)
+            if not other or executor != self.cfg["roles"]["local"]:
+                raise
+            self.log(f"  #{tid} {executor} unavailable, using {other} for prose")
+            db.update(self.conn, tid, backend=other)
+            return self.call(other, tid, "execute", prompt, EXEC_SYS), other
+
     def _research(self, task, executor, prompt, files) -> tuple[str, str]:
         """A local model that can search does the task as staged research (see research.py),
         unless it judges that the task needs none; a task sized up as needing the web always
@@ -581,9 +593,13 @@ class Night:
         out = run(executor)
         if out is not None:
             return out, executor
-        return (self.call(executor, tid, "execute", prompt, EXEC_SYS, files=files)
-                + "\n\n---\n*night-elves: the model judged that this task needed no web "
-                  "research, so this answer is from its own knowledge and the task's text.*"), executor
+        if files:
+            return self.call(executor, tid, "execute", prompt, EXEC_SYS, files=files), executor
+        answer, executor = self._plain(task, executor, prompt)
+        if not verify.JSON_REQUEST.search(policy.request_text(task)):
+            answer += ("\n\n---\n*night-elves: the model judged that this task needed no web "
+                       "research, so this answer is from its own knowledge and the task's text.*")
+        return answer, executor
 
     def _done(self, task) -> str:
         db.update(self.conn, task["id"], status="done", last_error=None, feedback=None,

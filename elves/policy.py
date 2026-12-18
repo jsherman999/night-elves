@@ -5,9 +5,10 @@ cycle, then spend what is left at an even pace, and in the last days let the
 frontier model do the hard tasks outright.
 """
 from __future__ import annotations
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
-from . import attachments, config, db
+from . import attachments, config, db, verify
 
 MIN_USD = 0.05  # below this, treat tonight's API allowance as used up
 
@@ -89,10 +90,38 @@ def local_search(cfg: dict, name: str | None) -> bool:
     c = cfg["backends"].get(name or "", {})
     return c.get("type") == "openai_compat" and bool(c.get("search_url"))
 
-def route(task, cfg: dict, state: State, ok) -> Route | None:
+EXACT_PDF = re.compile(
+    r"\b(?:json|csv|tsv|verbatim|transcrib\w*|ocr|exact(?:ly)?|extract\w*|"
+    r"leading zeros?|machine.readable|fields?|serial numbers?|invoice numbers?|"
+    r"(?:integer|number|digits) only|only (?:an? )?(?:integer|number))\b", re.I)
+
+def request_text(task) -> str:
+    return "\n".join(task[k] or "" for k in ("prompt", "criteria") if k in task.keys())
+
+def prose_fallback(task, roles, ok):
+    name = roles.get("local_fallback")
+    if (name and name != roles["local"] and ok(name)
+            and not verify.JSON_REQUEST.search(request_text(task))):
+        return name
+    return None
+
+def vision_route(task, roles, kinds, ok):
+    normal, backup = roles.get("local_vision"), roles.get("vision_fallback")
+    precise = roles.get("precision_vision")
+    if precise and "pdf" in kinds and EXACT_PDF.search(request_text(task)):
+        choices = (precise, normal, backup)
+    else:
+        choices = (normal, backup)
+    # On retry prefer a different model, including for exact extraction.
+    if task["attempts"]:
+        previous = (task["backend"] if "backend" in task.keys() else None) or choices[0]
+        choices = sorted(choices, key=lambda name: name == previous)
+    return next((n for n in choices if n and ok(n)), None)
+
+def route(task, cfg: dict, state: State, ok, trial=None) -> Route | None:
     """ok(name) says whether a backend can be used right now. None = leave queued."""
     if task["tier"] == "agent":
-        return agent_route(task, cfg, ok)
+        return agent_route(task, cfg, ok, trial)
     r, lim = cfg["roles"], cfg["limits"]
     local = r["local"] if ok(r["local"]) else None
     frontiers = [r["frontier_api"], *names(cfg, "frontier_sub")]
@@ -115,11 +144,7 @@ def route(task, cfg: dict, state: State, ok) -> Route | None:
     if "data" in kinds:  # only the agent can work on these; intake already insists on it
         return None
     if kinds & attachments.VISUAL:  # images or PDFs: Claude, or a local vision model
-        vision = r.get("local_vision")
-        backup = r.get("vision_fallback")
-        if backup and ok(backup) and (task["attempts"] or not vision or not ok(vision)):
-            vision = backup
-        vision = vision if vision and ok(vision) and attachments.local_can_see(fs) else None
+        vision = vision_route(task, r, kinds, ok) if attachments.local_can_see(fs) else None
         if task["tier"] == "local":
             return Route(None, vision, None) if vision else None
         if task["tier"] == "frontier" or not vision:
@@ -129,6 +154,8 @@ def route(task, cfg: dict, state: State, ok) -> Route | None:
         if state.mode == "endgame" and frontier and task["priority"] <= lim["hard_priority"]:
             return Route(None, frontier, None)
         return Route(None, vision, None)  # no planner or reviewer: they couldn't see the images
+    if not local and needs != "web" and (needs == "answer" or not local_search(cfg, r["local"])):
+        local = prose_fallback(task, r, ok)
     if task["tier"] == "local":
         return Route(None, local, None) if local else None
     if task["tier"] == "frontier":
@@ -145,10 +172,51 @@ def route(task, cfg: dict, state: State, ok) -> Route | None:
         return Route(None, local, second or rev)
     return Route(frontier, local, frontier or second or rev)
 
-def is_local_agent(cfg, name):
-    return bool(name) and name in (cfg["roles"].get("local_agent"), cfg["roles"].get("local_agent_trial"))
+AGENT_TRIALS = ("small_agent_trial", "local_agent_trial")
 
-def agent_route(task, cfg: dict, ok) -> Route | None:
+def is_trial_agent(cfg, name):
+    return bool(name) and any(name == cfg["roles"].get(role) for role in AGENT_TRIALS)
+
+def is_local_agent(cfg, name):
+    return bool(name) and (name == cfg["roles"].get("local_agent") or is_trial_agent(cfg, name))
+
+CODE_TASK = re.compile(
+    r"\b(?:code|coding|codebase|script|program|package|app|software|command.line|cli|api|"
+    r"repository|repo|github|bug|debug|unit tests?|test suite|refactor|python\d*|javascript|"
+    r"typescript|rust|swift|website|web app|html|css|sql|implement|feature|function|pytest)\b|"
+    r"\.(?:py|js|ts|jsx|tsx|sh|go|rs|java|swift|cpp|rb|c|h)\b", re.I)
+PRECISION_TASK = re.compile(
+    r"\b(?:audits?|auditing|parse[sd]?|parsers?|parsing|regex\w*|regular expressions?|reconcil\w*|"
+    r"rejected|reviewer feedback|strict validation|data integrity)\b", re.I)
+SMALL_EDIT = re.compile(
+    r"\b(?:typo[s]?|one[- ]line|single[- ]line|small (?:edit|fix|change|patch)|"
+    r"minor (?:edit|fix|change)|rename (?:a |the )?(?:variable|label|parameter))\b", re.I)
+TEST_SIGNAL = re.compile(
+    r"\b(?:pytest|unittest|(?:npm|yarn|pnpm|swift|cargo|go) test|make (?:test|check)|"
+    r"existing (?:unit |regression )?tests?|test suite|check\.sh)\b", re.I)
+RISKY_EDIT = re.compile(
+    r"\b(?:auth\w*|security|permissions?|payments?|credentials?|migrat\w*|database|"
+    r"deploy\w*|production|refactor\w*|delete|push|no (?:existing )?tests?|"
+    r"skip (?:the )?tests?|(?:do not|don't) run)\b", re.I)
+
+def coding_trials(task, cfg, tried):
+    """Ordered choices for a local job. Failed checks and rejected work go to the baseline."""
+    if (task["push_target"] or task["feedback"] or task["priority"] <= cfg["limits"]["hard_priority"]
+            or not CODE_TASK.search(task["prompt"])):
+        return ()
+    text = request_text(task)
+    if PRECISION_TASK.search(text):
+        return ()
+    if tried or task["session"]:
+        # A failed start or timeout from the small worker can use the routine pilot once.
+        small = cfg["roles"].get("small_agent_trial")
+        return ("local_agent_trial",) if tried == 1 and small and task["backend"] == small else ()
+    if (SMALL_EDIT.search(task["prompt"]) and TEST_SIGNAL.search(text)
+            and not RISKY_EDIT.search(text) and not attachments.files(task)):
+        return AGENT_TRIALS
+    return ("local_agent_trial",)
+
+def agent_route(task, cfg: dict, ok, trial=None) -> Route | None:
     """The local agent (when roles.local_agent names one) goes first, like the local model for
     text; a frontier agent (roles.agent: Claude's, or the first in the list that can run now)
     takes over after escalate_after runs that failed or ran out of time, and takes hard tasks
@@ -159,8 +227,13 @@ def agent_route(task, cfg: dict, ok) -> Route | None:
     la = r.get("local_agent")
     strong = [n for n in names(cfg, "agent")
               if n in cfg["backends"] and cfg["backends"][n].get("enabled", True)]
-    if la and ok(la) and (not strong or (tried < lim["escalate_after"]
-                                         and task["priority"] > lim["hard_priority"])):
-        return Route(None, la, None)
+    if la and (not strong or (tried < lim["escalate_after"]
+                              and task["priority"] > lim["hard_priority"])):
+        if trial:
+            for role in coding_trials(task, cfg, tried):
+                if worker := trial(task, role):
+                    return Route(None, worker, None)
+        if ok(la):
+            return Route(None, la, None)
     first = next((n for n in strong if ok(n)), None)
     return Route(None, first, None) if first else None

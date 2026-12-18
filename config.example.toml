@@ -138,7 +138,32 @@ PIP_CACHE_DIR = "{cwd}/.cache/pip"
 npm_config_cache = "{cwd}/.cache/npm"
 CARGO_HOME = "{cwd}/.cache/cargo"
 
-[backends.inkling_trial]                 # optional first coding turn, same sandbox as local_agent
+[backends.qwen4_agent]                 # optional first coding turn, same sandbox as local_agent
+enabled = false
+type = "command"
+argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",
+        "opencode", "run", "--standalone", "--auto", "--format", "json",
+        "-m", "qwen4/qwen4-35b-a3b"]
+output = "opencode-json"
+session_args = ["--session", "ses_{session_hex}", "--title", "Night Elves #{task_id}"]
+new_session_on = ["compaction"]
+trial_tasks = 5
+max_runs_per_night = 5
+timeout = 1800
+stall_timeout = 720
+
+[backends.qwen4_agent.env]
+OPENCODE_CONFIG = "~/.night-elves/opencode.json"
+XDG_CONFIG_HOME = "{cwd}/.cache/config"
+XDG_DATA_HOME = "{cwd}/.cache/data"
+XDG_STATE_HOME = "{cwd}/.cache/state"
+XDG_CACHE_HOME = "{cwd}/.cache"
+UV_CACHE_DIR = "{cwd}/.cache/uv"
+PIP_CACHE_DIR = "{cwd}/.cache/pip"
+npm_config_cache = "{cwd}/.cache/npm"
+CARGO_HOME = "{cwd}/.cache/cargo"
+
+[backends.inkling_trial]                 # optional small edits with existing tests
 enabled = false
 type = "command"
 argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",
@@ -248,14 +273,17 @@ SSL_CERT_FILE = "/etc/ssl/cert.pem"       # in the sandbox Codex can't ask macOS
                              # roles also take a list, e.g. agent = ["claude_agent", "other"]:
                              # the first one that can run now does the job
 local = "local"
+local_fallback = ""          # "qwen4" for ordinary prose when the local writer fails
 frontier_api = "claude_api"
 frontier_sub = "claude_cli"
 second_opinion = "codex"
 agent = "claude_agent"
 local_vision = ""            # "local_vision" to use the block above
+precision_vision = ""        # "local_vision" for exact PDF extraction
 vision_fallback = ""         # local model to use on an image or PDF retry
 local_research_trial = ""    # distinct openai_compat backend with trial_tasks = 5
-local_agent_trial = ""       # distinct command backend with trial_tasks = 5
+local_agent_trial = ""       # "qwen4_agent" for the routine coding pilot
+small_agent_trial = ""       # "inkling_trial" for small, tested edits only
 local_review = ""            # reviews local answers when no other reviewer is free; "" = local itself
 local_agent = ""             # "local_agent": agent tasks try it first (see Agent tier)
 agent_review = ""            # "codex": reads the local agent's work before it is accepted

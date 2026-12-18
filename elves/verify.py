@@ -5,7 +5,7 @@ that exits 0 only when the work is right. night-elves runs that command itself a
 has exited, under sandbox-exec: writes only in the workspace and the temp folders, no network
 except localhost, no secrets, and no sudo, osascript, security, launchctl or ssh."""
 from __future__ import annotations
-import os, re, signal, subprocess, tempfile
+import json, os, re, signal, subprocess, tempfile
 from pathlib import Path
 
 SANDBOX = "/usr/bin/sandbox-exec"
@@ -18,6 +18,35 @@ DENY_EXEC = ("/usr/bin/sudo", "/usr/bin/su", "/usr/bin/login", "/usr/bin/osascri
 HOME_SECRETS = (".ssh", ".gnupg", ".aws", ".config", ".night-elves/env", "Library/Keychains",
                 "Library/Messages")
 TAIL = 3000  # characters of the check's output kept for the result and the feedback
+
+# Match explicit output instructions. An input named data.json is not an instruction.
+JSON_REQUEST = re.compile(
+    r"(?<!not )(?<!don't )\b(?:return|output|respond with|reply with|give me|provide)\s+"
+    r"(?:only\s+)?(?:a\s+)?(?:(?:strict|valid|raw)\s+)?json\b"
+    r"(?!\s+(?:file|schema|example|code|snippet)\b)|\bjson only\b", re.I)
+
+def json_error(request: str, answer: str) -> str:
+    """Check explicit JSON responses, including the flat string arrays used in extraction."""
+    match = JSON_REQUEST.search(request)
+    if not match:
+        return ""
+    def invalid_constant(value):
+        raise ValueError(value)
+    try:
+        result = json.loads(answer, parse_constant=invalid_constant)
+    except (ValueError, RecursionError):
+        return "Return only valid JSON, without Markdown fences or extra text."
+    shape = request[match.end():].strip().lower()
+    if shape.startswith("object") and not isinstance(result, dict):
+        return "Return a JSON object."
+    if shape.startswith("array"):
+        if not isinstance(result, list):
+            return "Return a JSON array."
+        if re.match(r"array (?:of (?:(?:\d+|two|three|four|five|six) )?(?:two-digit )?"
+                    r"strings?\b|\[.+?\] as strings\b)", shape):
+            if not all(isinstance(v, str) for v in result):
+                return "Return one flat JSON array of strings, without a nested array."
+    return ""
 
 def contract(answer: str) -> tuple[str | None, str | None]:
     """(status, check) from the end of an agent's reply. status is DONE, INCOMPLETE or None

@@ -198,7 +198,11 @@ def answers(s: Setup) -> Fig:
         f.box(700, 128, 300, 64, ["It waits", "no Claude backend is set up"], "fail")
     f.ask(300, 250, 250, 90, ["Images or PDFs", "attached?"])
     if vision:
-        f.box(700, 250, 300, 52, ["A local vision model reads them", s.tag(vision)], "local")
+        exact = s.name("precision_vision")
+        lines = ([f"Images and PDFs · {s.model(vision) or vision[:18]}",
+                  f"Exact PDF fields · {s.model(exact) or exact[:18]}"]
+                 if exact else ["A local vision model reads them", s.tag(vision)])
+        f.box(700, 250, 300, 52, lines, "local")
     else:
         f.box(700, 250, 300, 52, ["Claude reads them", "no local vision model is set up"],
               s.kind(claude) if claude else "fail")
@@ -258,8 +262,14 @@ def agents(s: Setup) -> Fig:
         f.box(775, 132, 260, 64, ["No Claude agent is set up", "the local agent keeps the task"], "fail")
     if la:
         trial = s.name("local_agent_trial")
-        label = f"First try if eligible: {trial}" if trial else "The local agent works on it"
-        f.box(450, 248, 280, 58, [label, s.tag(la), s.hours(la)], s.kind(la))
+        small = s.name("small_agent_trial")
+        lines = ([f"Routine code · {s.model(trial) or trial[:18]}"] if trial else [])
+        if small:
+            lines.append(f"Tested edits · {s.model(small) or small[:16]}")
+        lines.append(f"Repairs · {s.model(la) or la[:14]}")
+        if not trial and not small:
+            lines = ["The local agent works on it", s.tag(la), s.hours(la)]
+        f.box(450, 248, 280, 58, lines, s.kind(la))
     else:
         f.box(450, 248, 280, 58, ["No local agent is set up", "every agent task goes to Claude's agent"])
     f.ask(450, 368, 250, 90, ["How did the", "run end?"])

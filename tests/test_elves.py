@@ -2206,6 +2206,8 @@ class LocalSearchTests(Base):
         from http.server import BaseHTTPRequestHandler
         class H(BaseHTTPRequestHandler):
             def do_GET(self):
+                # Record the request before the client can receive the response and check the log.
+                H.seen.append(self.path)
                 code, ctype, body, *extra = routes.get(self.path.split("?")[0], (404, "text/plain", b"no"))
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
@@ -2214,7 +2216,6 @@ class LocalSearchTests(Base):
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(body)
-                H.seen.append(self.path)
             def log_message(self, *a):
                 pass
         H.seen = []

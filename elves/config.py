@@ -23,11 +23,14 @@ DEFAULTS = {
     "roles": {"local": "local", "frontier_api": "claude_api",
               "frontier_sub": "claude_cli", "second_opinion": "codex", "agent": "claude_agent",
               "local_vision": "",  # a local model that sees images, e.g. "local_vision"
+              "local_fallback": "",  # ordinary prose when the primary local writer fails
               "local_review": "",  # reviews local answers; "" = the local model itself
               "local_agent": "",  # agent tasks try this first, e.g. "local_agent" (opencode)
               "local_agent_trial": "",  # first attempts only, limited by backend.trial_tasks
+              "small_agent_trial": "",  # small coding edits with a named test
               "local_research_trial": "",  # only after the local planner decides to search
               "vision_fallback": "",  # second local vision model for a retry
+              "precision_vision": "",  # exact fields or structured output from a PDF
               # A manager for the local agent, e.g. "codex" for each: it reads the workspace.
               "agent_plan": "",     # writes the plan the local agent follows
               "agent_review": "",   # reads work whose check passed, before it is accepted
@@ -76,13 +79,24 @@ def load(path: str | None = None) -> dict:
                                            and all(isinstance(n, str) for n in v)):
             raise ValueError(f"roles.{role} must be a backend's name"
                              + (", or a list of them" if role in ROLE_LISTS else ""))
-    for role, expected in (("local_agent_trial", "command"), ("local_research_trial", "openai_compat")):
+    for role, expected in (("local_agent_trial", "command"), ("small_agent_trial", "command"),
+                           ("local_research_trial", "openai_compat")):
         name = cfg["roles"].get(role)
         if name:
             c = cfg["backends"].get(name, {})
             count = c.get("trial_tasks", 0)
             if c.get("type") != expected or type(count) is not int or count < 1:
                 raise ValueError(f"{role} requires a {expected} backend with positive trial_tasks")
+    agents = [cfg["roles"][r] for r in ("local_agent", "local_agent_trial", "small_agent_trial")
+              if cfg["roles"][r]]
+    if len(agents) != len(set(agents)):
+        raise ValueError("Local agent roles require distinct backends for trial accounting")
+    precision = cfg["roles"]["precision_vision"]
+    if precision and not cfg["backends"].get(precision, {}).get("vision"):
+        raise ValueError("precision_vision requires a vision backend")
+    writer = cfg["roles"]["local_fallback"]
+    if writer and cfg["backends"].get(writer, {}).get("type") != "openai_compat":
+        raise ValueError("local_fallback requires an openai_compat backend")
     owner = cfg["github"]["owner"]
     if not isinstance(owner, str) or (owner and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", owner)):
         raise ValueError("github.owner must be a GitHub login, without @ or a repository name")

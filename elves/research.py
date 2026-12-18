@@ -286,10 +286,12 @@ def run(prompt: str, brief: str, ask, check, s: webtools.Session, o: Opts, must=
     return answer.rstrip() + record(s, notes, dropped, verified, flagged, checker, given_to_read,
                                     "no checker available")
 
+RECORD_HEADING = "\n\n---\n*night-elves research record (kept by the harness, not written by the model)*\n"
+
 def record(s, notes, dropped, links: Links, flagged, checker, given_to_read=(), unchecked="") -> str:
     """What happened, as the harness saw it."""
     n = sum(len(v) for v in notes.values())
-    out = ["\n\n---\n*night-elves research record (kept by the harness, not written by the model)*\n",
+    out = [RECORD_HEADING,
            f"- {len(s.searches)} search{'' if len(s.searches) == 1 else 'es'}; notes taken from "
            f"{len(notes)} page{'' if len(notes) == 1 else 's'} ({n} notes"
            + (f"; {dropped} more dropped for missing or unmatched quotes" if dropped else "")

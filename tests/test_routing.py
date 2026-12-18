@@ -137,12 +137,15 @@ class RoutingTests(Base):
         example = config.load(str(root / "config.example.toml"))
         oc = root / "opencode.example.json"
         bench = runpy.run_path(str(root / "scripts" / "agent-bench.py"))
-        for name, expected, port in (("inkling_trial", "inkling", 8766),
-                                     ("local_agent", "lmstudio", 1234)):
+        for name, expected, port, ctx in (("inkling_trial", "inkling", 8766, 131072),
+                                          ("qwen4_agent", "qwen4", 18946, 65536),
+                                          ("local_agent", "lmstudio", 1234, 131072)):
             b = example["backends"][name]
             b["env"]["OPENCODE_CONFIG"] = str(oc)
             model = b["argv"][bench["model_index"](b["argv"])].split("/", 1)[1]
-            provider = bench["prepare_opencode"](b, [(model, 131072)], Path(self.tmp))
+            entry = json.loads(oc.read_text())["providers"][expected]["models"][model]
+            self.assertEqual(entry["limit"], {"context": ctx, "output": 16384})
+            provider = bench["prepare_opencode"](b, [(model, ctx)], Path(self.tmp))
             self.assertEqual(provider, expected)
             entry = json.loads((Path(self.tmp) / "opencode.json").read_text())["providers"][provider]
             self.assertIn(model, entry["models"])
