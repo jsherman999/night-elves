@@ -16,6 +16,7 @@ NO_CHECK = {"", "none", "n/a", "na", "-"}
 DENY_EXEC = ("/usr/bin/sudo", "/usr/bin/su", "/usr/bin/login", "/usr/bin/osascript",
              "/usr/bin/security", "/bin/launchctl", "/usr/bin/ssh", "/usr/bin/scp", "/usr/bin/sftp")
 HOME_SECRETS = (".ssh", ".gnupg", ".aws", ".config", ".night-elves/env", "Library/Keychains",
+                ".claude/.credentials.json", ".codex/auth.json", ".git-credentials", ".netrc",
                 "Library/Messages")
 TAIL = 3000  # characters of the check's output kept for the result and the feedback
 

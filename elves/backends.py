@@ -2,6 +2,7 @@
 from __future__ import annotations
 import base64, json, os, signal, subprocess, time, urllib.request
 from dataclasses import dataclass
+from . import auth
 
 class BackendError(RuntimeError):
     pass
@@ -231,7 +232,11 @@ class Command:
         argv = [os.path.expanduser(a) if a.startswith("~/") else a for a in self.c["argv"]]
         as_arg = any("{prompt}" in a for a in argv)
         argv = [a.replace("{prompt}", full) for a in argv] + list(args)
-        env = environ(self.c, cwd)
+        try:
+            env = auth.claude_env(self.c, environ(self.c, cwd))
+        except (OSError, ValueError) as e:
+            raise LoginRequired(f"{self.name}: check the worker's Claude token with elf auth.",
+                                Result("")) from e
         if cwd:
             env["PWD"] = os.path.realpath(cwd)  # OpenCode uses PWD to locate its project
         limit = self.c.get("timeout", 1800)
@@ -311,9 +316,13 @@ class Command:
                     res.tokens_in or res.tokens_out) and any(
                         s in (detail + "\n" + res.text + "\n" + err).lower() for s in
                         ("failed to authenticate", "authentication_failed", "claude auth login",
-                         "login reached its time limit", "not logged in")):
+                         "login reached its time limit", "not logged in", "login expired",
+                         "invalid oauth token", "oauth token has expired")):
+                if "CLAUDE_CODE_OAUTH_TOKEN" in env:
+                    raise LoginRequired(f"{self.name}: renew the Claude automation token with "
+                                        "claude setup-token and elf auth --install-claude.", Result(""))
                 raise LoginRequired(f"{self.name}: Claude login required. Run `claude auth login` "
-                                    "on the worker Mac.", res)
+                                    "on the worker Mac or install a setup token.", Result(""))
             prefix = f"exit {p.returncode}: " if p.returncode else ""
             raise SpentError(f"{self.name}: {prefix}{(detail or out.strip())[-500:]}", res)
         return res
@@ -454,6 +463,9 @@ def environ(c: dict, cwd: str | None) -> dict:
     for k, v in c.get("env", {}).items():
         if "{cwd}" not in v or cwd:
             env[k] = os.path.expanduser(v.replace("{cwd}", cwd or ""))
+    # Even env_unset=[] must not pass the worker's OAuth secrets to a check or local model.
+    for name in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "ANTHROPIC_AUTH_TOKEN"):
+        env.pop(name, None)
     return env
 
 TYPES = {"openai_compat": OpenAICompat, "anthropic_api": AnthropicAPI, "command": Command}

@@ -2,7 +2,7 @@
 from __future__ import annotations
 import argparse, sys
 from datetime import datetime
-from . import attachments, backends, config, db, notify, policy, when
+from . import attachments, auth, backends, config, db, notify, policy, when
 from .dispatcher import Night
 
 def describe(t) -> str:
@@ -61,11 +61,23 @@ def main(argv=None) -> int:
     n.add_argument("--no-notify", action="store_true")
     n.add_argument("--due-only", action="store_true",
                    help="only scheduled tasks that are due; quiet when there are none")
+    auth_cmd = sub.add_parser("auth", help="check worker login status without submitting a job")
+    auth_cmd.add_argument("--install-claude", action="store_true",
+                          help="read a setup token privately and test one tool-free subscription request")
     sub.add_parser("budget", help="show API-credit pacing")
     sub.add_parser("serve", help="start the web/SMS intake server")
     args = ap.parse_args(argv)
 
     cfg = config.load(args.config)
+    if args.cmd == "auth":
+        if args.install_claude:
+            return auth.setup(cfg)
+        results = list(auth.checks(cfg))
+        for problem, summary in results:
+            print(("Warning: " if problem else "") + summary)
+        if not results:
+            print("No worker checks enabled. See use_setup_token and github.check_host_login.")
+        return int(any(issue for issue, _ in results))
     if args.cmd == "serve":
         from . import web
         web.serve(cfg)
@@ -176,6 +188,10 @@ def main(argv=None) -> int:
         if args.due_only and not stats["done"] + stats["failed"] + stats["retried"]:
             return 0
         text = notify.digest(cfg, conn, stats["run_start"])
+        if not args.due_only:
+            for problem, summary in auth.checks(cfg):
+                if problem:
+                    text += "\nWorker login: " + summary
         print(text)
         if not args.no_notify:
             notify.send(cfg, text, f"digest-{now:%Y-%m-%d-%H%M}" if args.due_only else None)

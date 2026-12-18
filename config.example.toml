@@ -17,6 +17,7 @@ conserve_night_cap_usd = 2.0 # early-cycle ceiling (frontier-tier tasks and esca
 max_usd_per_task = 3.0       # API credit one task may use across all its calls; 0 = no limit
 
 [limits]
+local_on_login_failure = false # one reviewed local recovery per eligible agent job per night
 max_attempts = 3             # then the task is marked failed
 escalate_after = 2           # failed (or, for agents, timed-out) local runs before Claude takes over
 max_minutes = 360            # stop starting new tasks after this long
@@ -84,6 +85,9 @@ price_out = 20.0
 
 [backends.claude_cli]                     # Claude Code headless, on your subscription limits
 type = "command"
+use_setup_token = true                   # elf auth --install-claude, otherwise the normal profile
+env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1"
+# env.CLAUDE_CONFIG_DIR = "~/.claude"     # only if this is the profile tested under launchd
 argv = ["claude", "-p", "{prompt}"]
 window = [1, 5]                           # local hours it may run: 01:00 up to 05:00
 max_runs_per_night = 5
@@ -92,6 +96,7 @@ timeout = 1800
 # SSH_AUTH_SOCK and GIT_ASKPASS. Setting env_unset replaces the full list.
 
 [backends.claude_agent]                   # agent tier only: Claude Code that may run commands
+use_setup_token = true
 type = "command"                          # prompt goes on stdin; cwd is ~/.night-elves/work/<id>
 argv = ["claude", "-p", "--restricted", "--strict-mcp-config",
         "--tools", "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
@@ -106,6 +111,8 @@ timeout = 5400                            # then the whole process group is kill
 # notes = "..."                           # added to the agent's instructions (see local_agent)
 
 [backends.claude_agent.env]               # caches live in the workspace, the only writable place
+CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1"
+# CLAUDE_CONFIG_DIR = "~/.claude"         # use the same tested profile as claude_cli
 UV_CACHE_DIR = "{cwd}/.cache/uv"
 PIP_CACHE_DIR = "{cwd}/.cache/pip"
 npm_config_cache = "{cwd}/.cache/npm"
@@ -295,6 +302,7 @@ classifier = ""              # sizes up auto tasks as agent / web / answer; "" =
 guide = ""                   # writes a task's Guide / fix; "" = frontier_sub, else frontier_api
 
 [github]
+check_host_login = false      # check gh api user against owner in elf auth and the nightly digest
 owner = ""                   # default for "my repos". Explicit owners and URLs take precedence.
 inventory_command = ""       # optional public listing hint for agents, never run by the host
 

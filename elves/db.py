@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS spend (
   ts TEXT NOT NULL,
   backend TEXT NOT NULL,
   task_id INTEGER,
-  role TEXT,                                 -- plan | execute | review
+  role TEXT,                                 -- plan | execute | review | login | recovery | handoff
   tokens_in INTEGER NOT NULL DEFAULT 0,
   tokens_out INTEGER NOT NULL DEFAULT 0,
   usd REAL NOT NULL DEFAULT 0,               -- billed against the API credit
@@ -318,5 +318,14 @@ def trial_available(conn, backend: str, limit: int, task_id: int) -> bool:
     return not seen and used < limit
 
 def runs_since(conn, backend: str, since: str) -> int:
-    return conn.execute("SELECT COUNT(*) FROM spend WHERE backend=? AND ts>=?",
+    return conn.execute("SELECT COUNT(*) FROM spend WHERE backend=? AND ts>=? AND role IS NOT 'login'",
                         (backend, since)).fetchone()[0]
+
+def login_failures(conn, since: str) -> set[str]:
+    """Keep the minute timer from retrying a bad login on every waiting task."""
+    return {r[0] for r in conn.execute("SELECT DISTINCT backend FROM spend WHERE role='login' "
+                                       "AND ts>=?", (since,))}
+
+def recovered_since(conn, tid: int, since: str) -> bool:
+    return conn.execute("SELECT 1 FROM spend WHERE task_id=? AND role='recovery' AND ts>=? LIMIT 1",
+                        (tid, since)).fetchone() is not None

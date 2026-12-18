@@ -3,7 +3,7 @@ from __future__ import annotations
 import subprocess, sys
 from datetime import datetime
 from pathlib import Path
-from . import policy
+from . import db, policy
 
 def digest(cfg, conn, since: str, now: datetime | None = None) -> str:
     now = now or datetime.now().astimezone()
@@ -14,6 +14,8 @@ def digest(cfg, conn, since: str, now: datetime | None = None) -> str:
     lines = [f"night-elves {now:%a %b %d}: "
              f"{sum(r['status'] == 'done' for r in rows)} done, "
              f"{sum(r['status'] == 'failed' for r in rows)} failed, {queued} still queued"]
+    for name in sorted(db.login_failures(conn, since)):
+        lines.append(f"Login failed for {name}. Check elf auth on the worker.")
     base = cfg["web"].get("public_url", "").rstrip("/")
     for r in rows:
         if r["status"] in ("done", "failed") or (r["status"] == "queued" and r["last_error"]):

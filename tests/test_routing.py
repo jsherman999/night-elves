@@ -41,7 +41,7 @@ class RoutingTests(Base):
         self.assertNotIn("SSH", t["last_error"])
         self.assertEqual(night.down, {"claude_agent"})
         self.assertEqual(db.get(self.conn, two)["attempts"], 0)
-        self.assertEqual(db.runs_since(self.conn, "claude_agent", night.run_start), 1)
+        self.assertEqual(db.runs_since(self.conn, "claude_agent", night.run_start), 0)
         digest = notify.digest(self.cfg, self.conn, stats["run_start"], at(3)())
         self.assertIn(f"#{one} queued", digest)
         self.assertIn("claude auth login", digest)

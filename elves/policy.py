@@ -36,6 +36,7 @@ class Route:
     planner: str | None
     executor: str
     reviewer: str | None
+    recovery: bool = False
 
 def cycle_bounds(today: date, cycle_day: int) -> tuple[date, date]:
     y, m = today.year, today.month

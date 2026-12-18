@@ -167,7 +167,9 @@ class Night:
         # share one allowance instead of each starting a fresh one.
         self.period_start = db.iso(self.now().replace(hour=0, minute=0, second=0, microsecond=0))
         self.errors: dict[str, int] = {}
-        self.down: set[str] = set()
+        self.login_down = db.login_failures(conn, db.iso(self.now() - RETRY_DELAY))
+        self.down: set[str] = set(self.login_down)
+        self.recovering: set[int] = set()
         self.held: set[int] = set()  # hit a backend error; wait for the next run
         self.again: set[int] = set()  # ran out of time; continue once the others have had a turn
         self.slow: dict[tuple[int, str], int] = {}  # (task, backend): times out of time, this run
@@ -195,17 +197,22 @@ class Night:
                                    f"credit used, limit ${cap:.2f} ([budget] max_usd_per_task)")
             kw["budget_usd"] = cap - used
         t0 = time.monotonic()
-        def spent(res):
-            db.record_spend(self.conn, name, task_id, role, res.tokens_in, res.tokens_out,
+        def spent(res, event=None):
+            kind = "recovery" if role == "execute" and task_id in self.recovering else role
+            db.record_spend(self.conn, name, task_id, event or kind, res.tokens_in, res.tokens_out,
                             res.usd, ts=db.iso(self.now()), est_usd=res.est_usd,
                             secs=round(time.monotonic() - t0, 1))
         try:
             res = self.backends[name].run(prompt, system, **kw)
         except BackendError as e:
-            if isinstance(e, SpentError):  # failed, but the tokens were used (and billed)
+            if isinstance(e, LoginRequired):
+                self.login_down.add(name)
+                spent(e.result, "login")
+            elif isinstance(e, SpentError):  # failed, but the tokens were used (and billed)
                 spent(e.result)
-            elif role == "execute" and self.cfg["backends"][name].get("trial_tasks"):
-                spent(backends.Result(""))  # failed starts also consume a trial slot
+            elif role == "execute" and (task_id in self.recovering or
+                                        self.cfg["backends"][name].get("trial_tasks")):
+                spent(backends.Result(""))  # failed starts also consume a trial or recovery slot
             if isinstance(e, LoginRequired):
                 self.down.add(name)
                 self.log(f"  {e} Skipping this backend for the rest of the run.")
@@ -229,7 +236,9 @@ class Night:
             return text
         text += (f"\n\nGitHub account for 'my repos' and other unspecified ownership: {owner}. "
                  "Explicit owners and URLs take precedence. Never infer ownership from the OS "
-                 "login. Verify each repository's full_name. This identifies the account only.")
+                 "login. Verify each repository's full_name. This identifies the account only. "
+                 "If online access is allowed, use anonymous HTTPS for public GitHub reads. "
+                 "The host handles authorized pushes. Never run gh auth login or request secrets.")
         return text
 
     def size_up(self, task):
@@ -277,7 +286,28 @@ class Night:
                 return policy.Route(None, task["backend"], None)
             return None
         state = self.state()
-        return policy.route(task, self.cfg, state, lambda name: self.ok(name, state), self._trial)
+        r = policy.route(task, self.cfg, state, lambda name: self.ok(name, state), self._trial)
+        if not r and self._can_recover(task):
+            return policy.Route(None, self.cfg["roles"]["local_agent"], None, recovery=True)
+        return r
+
+    def _can_recover(self, task) -> bool:
+        """One supervised local attempt when an eligible frontier agent cannot sign in."""
+        limits = self.cfg["limits"]
+        if (not self.login_down or not limits.get("local_on_login_failure") or
+                task["tier"] != "agent" or task["push_target"] or task["pending_review"] or
+                task["attempts"] + 1 >= limits["max_attempts"] or
+                task["timeouts"] + 1 >= limits["max_timeouts"]):
+            return False
+        agents = policy.names(self.cfg, "agent")
+        if not any(n in self.login_down and policy.available(
+                n, self.cfg, self.conn, None, self.period_start, self.now()) for n in agents):
+            return False
+        local = self.cfg["roles"]["local_agent"]
+        reviewers = policy.names(self.cfg, "agent_review")
+        return bool(local and self.ok(local) and reviewers
+                    and any(n != local and self.ok(n) for n in reviewers + policy.names(self.cfg, "stand_in"))
+                    and not db.recovered_since(self.conn, task["id"], self.period_start))
 
     def process(self, task) -> str:
         """Returns the task's new status, or 'skipped' if nothing can take it tonight."""
@@ -291,6 +321,10 @@ class Night:
         self.log(f"#{tid} plan={r.planner} exec={r.executor} review={r.reviewer}")
         if not db.claim(self.conn, tid, "planning" if r.planner else "running", task):
             return "skipped"  # cancelled or changed since it was picked
+        if r.recovery:
+            self.log(f"  #{tid} using one reviewed local turn after a login failure")
+            self.recovering.add(tid)
+            self.held.add(tid)
         t0 = time.monotonic()
         try:
             return self._process(task, r)
@@ -392,9 +426,14 @@ class Night:
                                    error=NOT_ACCEPTED + "rejected by the reviewer")
         except LoginRequired as e:
             # This was a zero-token startup failure. Keep the task's remaining attempts.
-            self.held.add(tid)
-            delay = db.iso(self.now() + RETRY_DELAY) if task["run_after"] else None
-            db.update(self.conn, tid, status="queued", last_error=str(e), run_after=delay)
+            retry = (work is not None and not task["pending_review"] and not r.recovery
+                     and self.route(task) is not None)
+            (self.again if retry else self.held).add(tid)
+            delay = task["run_after"]
+            if delay and not retry:
+                delay = db.iso(self.now() + RETRY_DELAY)
+            db.update(self.conn, tid, status="queued", last_error=str(e), run_after=delay,
+                      session=task["session"])
             self.log(f"  #{tid} -> queued: {e}")
             return "retried"
         except CeilingError as e:  # trying again would only be refused again
@@ -612,7 +651,8 @@ class Night:
         if task["feedback"]:
             why.append(f"Your last attempt was not accepted:\n{task['feedback']}")
         err = task["last_error"] or ""
-        if err and not err.startswith(NOT_ACCEPTED):
+        if err and not err.startswith(NOT_ACCEPTED) and not any(
+                marker in err for marker in ("Claude login required", "elf auth", "claude auth login")):
             why.append(f"Your last run stopped before it finished: {err}")
         return "\n\n".join(why)
 

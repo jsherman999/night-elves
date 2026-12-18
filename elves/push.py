@@ -11,7 +11,7 @@ controls (core.fsmonitor and the like would run on the host). The branch is bund
 check sandbox, and the host fetches that bundle, which is plain data, into a fresh repository of
 its own and pushes from there."""
 from __future__ import annotations
-import re, shlex, shutil, subprocess, tempfile
+import os, re, shlex, shutil, subprocess, tempfile
 from pathlib import Path
 from . import verify
 
@@ -22,7 +22,8 @@ GITHUB = re.compile(r"^(?:https://(?:[^@/]+@)?github\.com/|git@github\.com:|ssh:
 NOTE = ("The owner authorized one GitHub push to {target} (owner/repo@branch). "
         "The sandbox has no GitHub credentials, so don't try to push "
         "or look for tokens. Clone the repository into the workspace with `git clone "
-        "--separate-git-dir=<folder>.gitdir <url> <folder>` (the sandbox blocks writes under a "
+        "--separate-git-dir=<folder>.gitdir https://github.com/OWNER/REPO.git <folder>` "
+        "with the approved owner and repo (the sandbox blocks writes under a "
         "`.git` folder, so a plain clone fails), commit your changes in that "
         "clone on the authorized branch, "
         "and put a line `PUSH: <clone folder> <branch>` just before the STATUS line. Once your "
@@ -54,7 +55,8 @@ def _git(*args, cwd=None) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                            "-c", "transfer.fsckObjects=true", *args], cwd=cwd,
                           capture_output=True, text=True, timeout=GIT_TIMEOUT,
-                          stdin=subprocess.DEVNULL)
+                          stdin=subprocess.DEVNULL,
+                          env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1"))
 
 def _config(repo: Path, root: Path) -> Path | None:
     """The clone's config file, or None if `repo` isn't a clone. Its .git is a folder, or a
@@ -120,6 +122,10 @@ def _one(cfg, work: Path, folder: str, branch: str, env: dict, target: str) -> s
         sent = _git("-C", str(tmp), "push", "--porcelain", dest, ref)
         tail = (sent.stdout + sent.stderr).strip()[-1500:]
         if sent.returncode:
+            if any(x in tail.lower() for x in ("authentication failed", "could not read username",
+                                               "invalid username or token", "terminal prompts disabled")):
+                return (f"GitHub host authentication failed for {owner}/{name}. Check gh auth status "
+                        "and gh auth setup-git on the worker. The task workspace is preserved.")
             return f"Push of `{branch}` to {owner}/{name} failed:\n```\n{tail}\n```"
         return f"Pushed `{branch}` to {owner}/{name}.\n```\n{tail}\n```"
     except (OSError, subprocess.SubprocessError) as e:

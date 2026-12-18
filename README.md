@@ -709,11 +709,58 @@ connections to unlisted hosts were all refused by the sandbox. A deny rule
 alone is not a boundary (`sh -c "sudo …"` gets past it); the sandbox is what
 stopped it. Add hosts a task needs to `allowedDomains`.
 
-If Claude Code reports an expired login before consuming any tokens, the
-dispatcher skips that backend for the rest of the run. The task keeps its
-remaining attempts. The morning digest includes errors for queued tasks.
-Sign in with `claude auth login` as the worker user on that Mac. A sandbox
-notice on stderr can accompany this error. Keep SSH credential access disabled.
+### Unattended worker sign-in
+
+Local inference runs without a Claude or GitHub login. A Claude Code turn
+uses the subscription. GitHub pushes run on the host after approval.
+Use `elf auth` as the worker user to check the configured sign-ins without
+submitting a task. The nightly digest includes warnings. A shell over SSH
+can see a different macOS Keychain from a LaunchAgent. Test the same
+`CLAUDE_CONFIG_DIR` and login context used by the scheduled job. Even
+setting the variable to the usual folder can select a different Keychain entry.
+
+For unattended Claude calls, set `use_setup_token = true` in both
+`[backends.claude_cli]` and `[backends.claude_agent]`. Without a token file,
+these use the existing Claude profile. To install or renew a
+[one-year Claude token](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token),
+run this in a private terminal on a computer with Claude Code and SSH access.
+
+```sh
+./scripts/setup-claude.sh user@worker
+```
+
+Approve in the browser, then copy the token printed by `claude setup-token`
+into the worker's hidden prompt. You can also run `elf auth --install-claude`
+directly on the worker. Installation makes one small tool-free subscription
+request and replaces `~/.config/night-elves/claude.oauth` atomically with a
+mode-600 file on success. No restart is needed. Keep the token out of chat,
+the global environment, prompts, git and launchd plists. The Claude process
+receives it only at launch with subprocess credential scrubbing enabled.
+Keep `~/.config` denied in every agent and check sandbox. Remove the file
+to return to the interactive profile. Removing the file does not revoke a token.
+
+`elf auth` reports the installation date and suggests renewal after 335 days.
+The actual lifetime starts when the token is generated. The check cannot
+detect early revocation without a request. For an interactive login the
+warning starts ten days before the reported upper bound, when available.
+
+A zero-token login failure keeps the prior session and costs no task attempt
+or nightly slot. The dispatcher skips that backend for the rest of the run
+and new timer runs observe a 30-minute cooldown. A second configured agent
+can take over. With `limits.local_on_login_failure = true`, an eligible
+agent job can instead use one local recovery per night during the affected
+agent's window. This needs an available local worker and independent reviewer.
+The normal checks, time limits and review still apply. Jobs with a push
+target, pending review or only one remaining attempt or timeout stay on their
+original policy. No paid API fallback is added.
+
+For GitHub, configure the worker account once with `gh auth login` and
+`gh auth setup-git --hostname github.com` if needed. Set
+`github.check_host_login = true` and `github.owner` to check the host's
+identity with a read-only API call. This does not test branch rules or write
+permission. Public reads use anonymous HTTPS. Keep GitHub credentials and
+the SSH agent outside task sandboxes. A private repository needs a separate
+authorized input, such as a snapshot supplied by the owner.
 
 ### Pushing to GitHub
 

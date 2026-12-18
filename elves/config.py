@@ -19,7 +19,8 @@ DEFAULTS = {
     },
     "limits": {"max_attempts": 3, "escalate_after": 2, "max_minutes": 360, "hard_priority": 3,
                "check_timeout": 600,  # seconds an agent's CHECK command may run
-               "max_timeouts": 4},  # agent runs a task may lose to the time limit before it fails
+               "max_timeouts": 4,  # agent runs lost to the time limit before the task fails
+               "local_on_login_failure": False},  # allow one reviewed local recovery per night
     "roles": {"local": "local", "frontier_api": "claude_api",
               "frontier_sub": "claude_cli", "second_opinion": "codex", "agent": "claude_agent",
               "local_vision": "",  # a local model that sees images, e.g. "local_vision"
@@ -72,6 +73,13 @@ def find_config(path: str | None = None) -> Path | None:
 def load(path: str | None = None) -> dict:
     p = find_config(path)
     cfg = _merge(DEFAULTS, tomllib.loads(p.read_text()) if p else {})
+    if type(cfg["limits"]["local_on_login_failure"]) is not bool:
+        raise ValueError("limits.local_on_login_failure must be true or false")
+    for name, c in cfg["backends"].items():
+        if "use_setup_token" in c and (type(c["use_setup_token"]) is not bool or
+                c.get("type") != "command" or not c.get("argv") or
+                os.path.basename(c["argv"][0]) != "claude"):
+            raise ValueError(f"{name}: use_setup_token is a boolean for Claude commands only")
     for k in ("db", "results", "work", "attachments"):
         cfg["paths"][k] = str(Path(cfg["paths"][k]).expanduser())
     for role, v in cfg["roles"].items():
