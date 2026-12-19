@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   feedback TEXT,                             -- reviewer feedback carried into the next attempt
   last_error TEXT,
   run_after TEXT,                            -- UTC; not started before this time
+  override_hours INTEGER NOT NULL DEFAULT 0,  -- one attempt, consumed on claim
   images TEXT,                               -- 0.4.0 only; moved to files
   files TEXT,                                -- JSON [{name, kind, size}] in attachments/<id>/
   criteria TEXT,                             -- "done when": what the result must satisfy
@@ -83,6 +84,7 @@ def connect(path: str) -> sqlite3.Connection:
                       ("publish_target", "TEXT"), ("publish_oid", "TEXT"),
                       ("publish_stage", "TEXT"), ("publish_state", "TEXT"),
                       ("needs", "TEXT"), ("secs", "REAL"),
+                      ("override_hours", "INTEGER NOT NULL DEFAULT 0"),
                       ("archived", "INTEGER NOT NULL DEFAULT 0"), ("budget_from", "TEXT"),
                       ("timeouts", "INTEGER NOT NULL DEFAULT 0")):  # agent time limits
         if col not in cols:
@@ -100,20 +102,25 @@ def connect(path: str) -> sqlite3.Connection:
 
 def add_task(conn, prompt: str, source="cli", priority=5, tier="auto", parent_id=None,
              run_after: str | None = None, files=(), on_insert=None, vision=False,
-             criteria: str | None = None, push_target: str | None = None) -> int:
+             criteria: str | None = None, push_target: str | None = None,
+             override_hours: bool = False) -> int:
     """on_insert(id) runs before the commit (attachments use it to move their files into
     place), so other connections never see the task without them. If it raises, nothing is
     added."""
     prompt = prompt.strip()
     _check(prompt, priority, tier, list(files), vision)
     now = iso()
+    if override_hours:
+        if tier != "auto" or source == REPAIR or run_after:
+            raise ValueError("Override hours requires an Auto task with no scheduled time.")
+        run_after = now
     try:
         cur = conn.execute(
             "INSERT INTO tasks (created_at, updated_at, source, prompt, priority, tier, parent_id,"
-            " run_after, files, criteria, push_target) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " run_after, files, criteria, push_target, override_hours) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (now, now, source, prompt, int(priority), tier, parent_id, run_after,
              json.dumps(list(files)) if files else None, (criteria or "").strip() or None,
-             push.validate(push_target, tier)))
+             push.validate(push_target, tier), int(override_hours)))
         if on_insert:
             on_insert(cur.lastrowid)
     except BaseException:
@@ -139,6 +146,28 @@ def _check(prompt=None, priority=None, tier=None, files=(), vision=False):
     if tier is not None and files:
         from .attachments import check_tier
         check_tier(tier, list(files), vision)
+
+def can_override(task) -> bool:
+    """The classifier promotes an Auto task needing tools to agent, retaining needs."""
+    return (task["status"] == "queued" and task["source"] != REPAIR
+            and not task["push_target"] and not task["publish_state"]
+            and (task["tier"] == "auto" or (task["tier"] == "agent" and task["needs"] == "agent")))
+
+def request_override(conn, task_id: int) -> None:
+    """Apply only to the queued task checked under this write lock."""
+    with conn:
+        if not conn.in_transaction:  # LAN requests already hold the lock
+            conn.execute("BEGIN IMMEDIATE")
+        task = get(conn, task_id)
+        if task is None:
+            raise LookupError(f"no task #{task_id}")
+        if task["status"] != "queued":
+            raise ValueError(f"#{task_id} is {task['status']}, so it can't be changed now")
+        if not can_override(task):
+            raise ValueError("Only a queued Auto task without a GitHub push can override hours.")
+        now = iso()
+        conn.execute("UPDATE tasks SET override_hours=1, run_after=?, updated_at=? WHERE id=?",
+                     (now, now, task_id))
 
 def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None:
     """Edit, cancel or requeue a task, but only while it is in one of the allowed states, so a
@@ -168,7 +197,10 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
     elif {"prompt", "criteria", "tier"} & fields.keys():
         fields["push_target"] = None
     if "prompt" in fields or "tier" in fields:
-        fields["needs"] = None  # an edited auto task is sized up again
+        # Preserve Auto origin on a promoted agent when saving the edit form.
+        if fields.get("tier", t["tier"]) != "agent" or t["tier"] != "agent":
+            fields["needs"] = None
+    fields["override_hours"] = 0  # edits, normal Run now and requeues revoke an override
     fields["updated_at"] = iso()
     sets = ", ".join(f"{k}=?" for k in fields)
     marks = ",".join("?" * len(allowed))
@@ -253,9 +285,9 @@ def classify(conn, task, needs: str) -> bool:
     cur = conn.execute(
         "UPDATE tasks SET needs=?, tier=?, updated_at=? WHERE id=? AND status='queued' "
         "AND tier='auto' AND needs IS NULL AND prompt=? AND criteria IS ? "
-        "AND priority=? AND run_after IS ?",
+        "AND priority=? AND run_after IS ? AND override_hours=?",
         (needs, tier, iso(), task["id"], task["prompt"], task["criteria"],
-         task["priority"], task["run_after"]))
+         task["priority"], task["run_after"], task["override_hours"]))
     conn.commit()
     return cur.rowcount == 1
 
@@ -263,11 +295,13 @@ def claim(conn, task_id: int, status: str, expected=None) -> bool:
     """Start work on a task, unless it was cancelled or edited away since it was picked."""
     guard, values = "", []
     if expected is not None:
-        for col in ("prompt", "criteria", "tier", "priority", "run_after", "push_target",
+        for col in ("prompt", "criteria", "tier", "priority", "run_after", "override_hours", "push_target",
                     "publish_state", "publish_target", "publish_oid"):
             guard += f" AND {col} IS ?"
             values.append(expected[col])
-    cur = conn.execute("UPDATE tasks SET status=?, updated_at=? WHERE id=? AND status='queued'" + guard,
+    # Keep the selected row for the attempt's review. Retries read the cleared flag.
+    cur = conn.execute("UPDATE tasks SET status=?, override_hours=0, updated_at=? "
+                       "WHERE id=? AND status='queued'" + guard,
                        (status, iso(), task_id, *values))
     conn.commit()
     return cur.rowcount == 1
@@ -283,7 +317,7 @@ def next_task(conn, skip=(), now: str | None = None, due_only=False):
         where += " AND run_after IS NOT NULL"
     return conn.execute(
         f"SELECT * FROM tasks WHERE status='queued' AND (run_after IS NULL OR run_after<=?) {where}"
-        " ORDER BY run_after IS NULL, priority, id LIMIT 1",
+        " ORDER BY override_hours DESC, run_after IS NULL, priority, id LIMIT 1",
         (now or iso(), *skip)).fetchone()
 
 def list_tasks(conn, status=None, limit=50, archived=None):

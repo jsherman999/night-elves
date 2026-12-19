@@ -28,6 +28,18 @@
   });
   const compose = one('#new-task');
   if (compose) {
+    const override = one('#override-hours'), tier = one('#tier'), time = one('#at');
+    const syncHours = () => {
+      const auto = tier.value === 'auto';
+      if (!auto) override.checked = false;
+      one('#override-option').hidden = !auto;
+      time.disabled = override.checked;
+      one('.clock-note').hidden = override.checked;
+    };
+    tier.addEventListener('change', syncHours);
+    override.addEventListener('change', syncHours);
+    addEventListener('pageshow', syncHours);
+    syncHours();
     const reveal = () => {
       if (location.hash !== '#new-task') return;
       compose.open = true;

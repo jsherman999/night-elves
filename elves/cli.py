@@ -7,6 +7,8 @@ from .dispatcher import Night
 
 def describe(t) -> str:
     at = f"@{when.label(t['run_after'])} " if t["run_after"] and t["status"] == "queued" else ""
+    if t["override_hours"]:
+        at = "due now (hours overridden) "
     arch = "(archived) " if t["archived"] else ""
     return (f"#{t['id']:<4} {t['status']:<9} p{t['priority']} {t['tier']:<8} "
             f"{t['source']:<4} {at}{arch}{' '.join(t['prompt'].split())[:60]}")
@@ -20,7 +22,10 @@ def main(argv=None) -> int:
     a.add_argument("-p", "--priority", type=int, default=5, help="1 = most important (default 5)")
     a.add_argument("-t", "--tier", choices=db.TIERS, default="auto")
     a.add_argument("--source", default="cli")
-    a.add_argument("--at", help="not before this local time: 01:30, 2pm, or 2026-11-12 01:30")
+    override_help = "make an Auto task due now and ignore backend hours for one attempt"
+    schedule = a.add_mutually_exclusive_group()
+    schedule.add_argument("--override-hours", action="store_true", help=override_help)
+    schedule.add_argument("--at", help="not before this local time: 01:30, 2pm, or 2026-11-12 01:30")
     a.add_argument("--done-when", "--criteria", dest="criteria", metavar="TEXT",
                    help="what the result must satisfy; the reviewer and the agent are held to it")
     a.add_argument("--from", dest="refs", action="append", default=[], metavar="ID",
@@ -54,6 +59,7 @@ def main(argv=None) -> int:
     w = e.add_mutually_exclusive_group()
     w.add_argument("--at", help="run at this local time instead")
     w.add_argument("--now", action="store_true", help="run within a minute (the backend's window still applies)")
+    w.add_argument("--override-hours", action="store_true", help=override_help)
     w.add_argument("--tonight", action="store_true", help="drop the scheduled time; run in the nightly run")
     n = sub.add_parser("run", help="work the queue now (launchd calls this nightly)")
     n.add_argument("--max-tasks", type=int)
@@ -92,7 +98,7 @@ def main(argv=None) -> int:
                 publish.destination(cfg, args.push_to)
             after = db.iso(when.parse_at(args.at, now)) if args.at else None
             kw = dict(source=args.source, priority=args.priority, tier=args.tier, run_after=after,
-                      criteria=args.criteria, push_target=args.push_to)
+                      criteria=args.criteria, push_target=args.push_to, override_hours=args.override_hours)
             refs = attachments.parse_refs(args.refs)
             with attachments.Staged(cfg) as staged:
                 for f in args.files:
@@ -102,6 +108,7 @@ def main(argv=None) -> int:
             print(e, file=sys.stderr)
             return 2
         print(f"queued #{tid}" + (f" for {when.label(after)}" if after else "")
+              + (" due now (hours overridden)" if args.override_hours else "")
               + (f" with {nfiles} file(s)" if nfiles else ""))
     elif args.cmd == "list":
         for t in db.list_tasks(conn, args.status):
@@ -145,6 +152,12 @@ def main(argv=None) -> int:
                                             ("push_target", args.push_to)) if v is not None}
                 if args.prompt is not None:
                     fields["prompt"] = sys.stdin.read() if args.prompt == "-" else args.prompt
+                if args.override_hours:
+                    if fields:
+                        raise ValueError("Save edits first, then request --override-hours on its own.")
+                    db.request_override(conn, args.id)
+                    print(describe(db.get(conn, args.id)))
+                    return 0
                 if args.at:
                     fields["run_after"] = db.iso(when.parse_at(args.at, now))
                 elif args.now:

@@ -178,12 +178,13 @@ class Night:
     def state(self):
         return policy.snapshot(self.cfg, self.conn, self.now(), self.period_start)
 
-    def ok(self, name, state=None):
+    def ok(self, name, state=None, *, task=None):
         # Only the API needs a budget lookup. Each route already has a fresh snapshot.
         if state is None and self.cfg["backends"].get(name, {}).get("type") == "anthropic_api":
             state = self.state()
         return name in self.backends and policy.available(
-            name, self.cfg, self.conn, state, self.period_start, self.now(), self.down)
+            name, self.cfg, self.conn, state, self.period_start, self.now(), self.down,
+            override_hours=bool(task is not None and task["override_hours"]))
 
     def call(self, name, task_id, role, prompt, system, cwd=None, files=(), args=()):
         kw = {k: v for k, v in (("cwd", cwd), ("files", files), ("args", args)) if v}
@@ -250,7 +251,7 @@ class Night:
         if name == "off":
             return task
         for candidate in dict.fromkeys((name, self.cfg["roles"]["local"])):
-            if not self.ok(candidate):
+            if not self.ok(candidate, task=task):
                 continue
             try:
                 reply = self.call(candidate, task["id"], "classify", f"Task:\n{task['prompt']}",
@@ -270,7 +271,7 @@ class Night:
 
     def _trial(self, task, role):
         name = self.cfg["roles"].get(role)
-        if not name or not self.ok(name):
+        if not name or not self.ok(name, task=task):
             return None
         if role == "local_research_trial" and (task["attempts"] or task["timeouts"]):
             return None
@@ -291,7 +292,7 @@ class Night:
                 return policy.Route(None, task["backend"], None)
             return None
         state = self.state()
-        r = policy.route(task, self.cfg, state, lambda name: self.ok(name, state), self._trial)
+        r = policy.route(task, self.cfg, state, lambda name: self.ok(name, state, task=task), self._trial)
         if not r and self._can_recover(task):
             return policy.Route(None, self.cfg["roles"]["local_agent"], None, recovery=True)
         return r
@@ -306,12 +307,14 @@ class Night:
             return False
         agents = policy.names(self.cfg, "agent")
         if not any(n in self.login_down and policy.available(
-                n, self.cfg, self.conn, None, self.period_start, self.now()) for n in agents):
+                n, self.cfg, self.conn, None, self.period_start, self.now(),
+                override_hours=task["override_hours"]) for n in agents):
             return False
         local = self.cfg["roles"]["local_agent"]
         reviewers = policy.names(self.cfg, "agent_review")
-        return bool(local and self.ok(local) and reviewers
-                    and any(n != local and self.ok(n) for n in reviewers + policy.names(self.cfg, "stand_in"))
+        return bool(local and self.ok(local, task=task) and reviewers
+                    and any(n != local and self.ok(n, task=task)
+                            for n in reviewers + policy.names(self.cfg, "stand_in"))
                     and not db.recovered_since(self.conn, task["id"], self.period_start))
 
     def process(self, task) -> str:
@@ -339,6 +342,8 @@ class Night:
         self.log(f"#{tid} plan={r.planner} exec={r.executor} review={r.reviewer}")
         if not db.claim(self.conn, tid, "planning" if r.planner else "running", task):
             return "skipped"  # cancelled or changed since it was picked
+        if task["override_hours"]:
+            self.log(f"  #{tid} one-attempt hours override used")
         if r.recovery:
             self.log(f"  #{tid} using one reviewed local turn after a login failure")
             self.recovering.add(tid)
@@ -557,7 +562,7 @@ class Night:
         spare = roles.get("local_review") or roles["local"]
         after = (*policy.names(self.cfg, "second_opinion"),
                  *policy.names(self.cfg, "stand_in"), spare, roles["local"])
-        names = [n for n in dict.fromkeys((r.reviewer, *after)) if n and self.ok(n)]
+        names = [n for n in dict.fromkeys((r.reviewer, *after)) if n and self.ok(n, task=task)]
         done_when = f"\n\nDone when:\n{crit}" if crit else ""
         prompt = f"Task:\n{self._brief(task)}{done_when}\n\nResult:\n{answer}"
         for i, name in enumerate(names):
@@ -593,7 +598,7 @@ class Night:
         if not managers or not (policy.is_local_agent(self.cfg, executor) or inspect):
             return "", None
         for name in dict.fromkeys(managers + policy.names(self.cfg, "stand_in")):
-            if name == executor or not self.ok(name):
+            if name == executor or not self.ok(name, task=task):
                 continue
             in_work = self.cfg["backends"].get(name, {}).get("type") == "command"
             if inspect and not in_work:
@@ -685,7 +690,7 @@ class Night:
         try:
             return self.call(executor, tid, "execute", prompt, EXEC_SYS), executor
         except BackendError:
-            other = policy.prose_fallback(task, self.cfg["roles"], self.ok)
+            other = policy.prose_fallback(task, self.cfg["roles"], lambda n: self.ok(n, task=task))
             if not other or executor != self.cfg["roles"]["local"]:
                 raise
             self.log(f"  #{tid} {executor} unavailable, using {other} for prose")
@@ -717,7 +722,7 @@ class Night:
 
         def run(writer):
             other = self.cfg["backends"][writer].get("check_with")
-            checker = other if other and self.ok(other) else writer
+            checker = other if other and self.ok(other, task=task) else writer
             return research.run(
                 prompt, self._brief(task),
                 lambda p, system: self.call(writer, tid, "execute", p, system, files=files),

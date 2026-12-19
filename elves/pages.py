@@ -72,6 +72,8 @@ def local(utc_iso: str) -> datetime:
 
 def when_text(t) -> str:
     if t["status"] == "queued":
+        if t["override_hours"]:
+            return "due now · hours overridden"
         return f"at {local(t['run_after']):%a %H:%M}" if t["run_after"] else "tonight"
     return f"{local(t['updated_at']):%a %H:%M}"
 
@@ -208,7 +210,8 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
          *, lan: bool = False, site="", app=False, trusted=False) -> str:
     """found: [(task, snippet)] for the search q. archived: the archived tasks, when asked for."""
     waiting = sorted((t for t in rows if t["status"] == "queued"),
-                     key=lambda t: (t["run_after"] is None, t["run_after"] or "", t["priority"], t["id"]))
+                     key=lambda t: (not t["override_hours"], t["run_after"] is None,
+                                    t["run_after"] or "", t["priority"], t["id"]))
     running = [t for t in rows if t["status"] in db.ACTIVE]
     recent = [t for t in rows if t["status"] not in ("queued", *db.ACTIVE)
               and not t["archived"]][:30]
@@ -237,6 +240,10 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
 {text_field('prompt','Prompt',placeholder='What should the elves do?',required=True,rows=4,cap=10)}
 {text_field('criteria','Done when',placeholder='How should the result be checked?',rows=2,cap=6)}
 {settings()}
+<div id=override-option><label for=override-hours>
+<input type=checkbox id=override-hours name=override_hours value=1 aria-describedby=override-hint>
+Run now, even outside Claude’s hours</label>
+<p class=hint id=override-hint>Auto only. Applies to the next attempt. Usage limits still apply.</p></div>
 <div><label for=from>Use results from earlier tasks</label>
 <input name=from id=from placeholder="Task numbers, e.g. 9, 12"></div>
 <div><label for=files>Attachments <span class=optional>(up to {attachments.MAX_FILES})</span></label>
@@ -516,7 +523,12 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     acts = []
     if not readonly:
         if status == "queued" and not job:
-            acts.append(button("now", "Run now"))
+            if t["override_hours"]:
+                acts.append(button("now", "Use normal hours", "quiet"))
+            else:
+                acts.append(button("now", "Run now"))
+                if db.can_override(t):
+                    acts.append(button("override_hours", "Override hours and run", "quiet"))
         if status in ("failed", "cancelled", "done") and not job:
             acts.append(button("retry", "Run again" if status == "done" else "Put back in the queue"))
         if t["archived"]:
@@ -534,7 +546,8 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
              ("Source", sources.get(t["source"], t["source"])),
              ("Added", f"{local(t['created_at']):%a %b %d %H:%M}")]
     if status == "queued":
-        facts.append(("Scheduled", f"{local(t['run_after']):%a %b %d %H:%M}" if t["run_after"] else "Nightly run"))
+        schedule = f"{local(t['run_after']):%a %b %d %H:%M}" if t["run_after"] else "Nightly run"
+        facts.append(("Scheduled", "Due now · hours overridden" if t["override_hours"] else schedule))
     if t["backend"]:
         facts.append(("Last backend" if status == "queued" else "Backend", t["backend"]))
     if "needs" in keys and t["needs"]:
@@ -551,6 +564,9 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     if status not in ("queued", *db.ACTIVE):
         head += f"<div class=stats>{usage_line(t, usage)}</div>"
     notice = (detail or {}).get("window_notice")
+    if status == "queued" and t["override_hours"] and not readonly:
+        head += ("<p class=hint>The next attempt can run outside normal hours. "
+                 "Saving edits restores normal hours. Usage limits still apply.</p>")
     if notice and notice not in (msg or ""):
         head += f"<p class=msg>{e(notice)}</p>"
     if t["last_error"]:

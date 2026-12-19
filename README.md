@@ -74,7 +74,7 @@ In every mode:
   mode: by codex if it's enabled, else by `roles.local_review` (or the local
   model itself).
 - "Frontier" means the API credit first. When tonight's allowance is used up,
-  it falls back to `claude -p`, which only runs inside its time window and up
+  it falls back to `claude -p`, which normally runs inside its time window and up
   to its nightly run cap, so the subscription is fresh in the morning.
 - Tonight's allowance is `remaining / days_left * burst`, capped per night.
   The allowance is checked before each call, not during one.
@@ -171,6 +171,8 @@ The Studio install script specifically checks the three Studio services.
 elf add "Summarise the open issues in ~/notes/issues.md"
 elf add -p 1 -t frontier "Design the schema for the access-review tool"
 elf add -t agent "Capture 5 seconds of the Bluesky firehose to a JSON file"
+elf add --override-hours "Check the latest release notes and summarize the changes"
+elf edit 8 --override-hours           # run an existing queued Auto task now
 elf add --at 01:30 -t agent "Record which hosts answer ping on the LAN"
 elf add -t agent --done-when "a screenshot of each form is in shots/" \
         "Clone github.com/me/app, run it, and screenshot its forms with Playwright"
@@ -189,11 +191,26 @@ elf cancel 4 5          # take queued tasks out of the queue
 elf edit 4 -t agent -p 2 --at 01:30    # also --prompt, --done-when, --now, --tonight
 ```
 
-`elf edit` and `elf cancel` only touch tasks that haven't started (queued, failed
-or cancelled); once a run picks a task up, it is left alone. `--now` means
-"within a minute" (the every-minute job below runs it, and sends the digest);
-`--tonight` drops a scheduled time so the 01:00 run takes it. Backend windows
-still apply. Local agents can run during the day. A task assigned to the overnight Claude agent waits for its window.
+Only queued, failed or cancelled tasks can be edited. **Run now** and
+`elf edit ID --now` make a task due immediately under normal backend hours.
+`--tonight` removes the scheduled time so the nightly run can pick it up.
+
+### Run an Auto task outside normal hours
+
+- On **Queue → New task**, leave the tier on **Auto**, check **Run now, even
+  outside Claude’s hours** and submit. Leave **Run at** blank.
+- For a queued Auto task, open its task number and select **Override hours
+  and run**. This also works after Auto has selected **Agent**. Save any
+  changes first. CLI users can run `elf edit ID --override-hours`.
+- The worker checks the queue every minute. It takes override requests first
+  when free. It leaves an active run alone. Auto still chooses the models.
+  Claude can start before 01:00 if selected. Authentication, availability,
+  review, sandbox, spending and run limits still apply.
+- The override lasts until the worker claims the next attempt. Retries use
+  normal hours. **Use normal hours** clears a pending override and leaves
+  the task due. Editing, rescheduling or cancelling also clears it.
+- This option is limited to Auto tasks without a GitHub push. Explicit tiers,
+  scheduled maintenance jobs and repair tasks keep their usual hours.
 
 Results land in `~/.night-elves/results/<id>.md`, with a `digest-<date>.txt`
 after each run.
@@ -228,7 +245,7 @@ before anything else. The Studio installer includes this agent with `--launchd`.
 What "at" means:
 
 - It's "not before", accurate to about a minute when nothing else is running.
-- The backend's window still applies. Claude agent tasks wait for the 01:00–07:00
+- Under normal hours Claude agent tasks wait for the 01:00–07:00
   window and Claude text tasks for 01:00–05:00. Local models run at any hour.
 - A scheduled task that hits a backend error is retried 30 minutes later.
 - Nightly caps (API allowance, runs per night) count from local midnight, so
@@ -342,13 +359,15 @@ the token (HttpOnly, SameSite=Strict, Secure over HTTPS), so changing
 | Request | Does |
 |---|---|
 | `POST /tasks` `{"prompt", "priority", "tier", "at", "criteria", "from", "push_target"}` | queue a task (`criteria`: done when; `from`: `"9, 12"` or `[9, 12]`) |
+| `POST /tasks` `{"prompt":"…","tier":"auto","override_hours":true}` | make the next attempt due now outside normal hours, omitting `at` |
 | `POST /tasks` as `multipart/form-data`, same fields plus `files` | queue a task with files |
 | `GET /tasks` | the latest 100 tasks |
 | `GET /tasks?q=3b2+emulator` | tasks whose prompt or result has every word, each with a `snippet` |
 | `GET /tasks/<id>` | one task, with its result text and its files |
 | `GET /tasks/<id>/f/<n>` | its nth file (1-based) |
 | `POST /tasks/<id>` `{"action": "save", "prompt", "tier", "priority", "at", "criteria", "push_target"}` | edit it (`"at": ""` clears the time) |
-| `POST /tasks/<id>` `{"action": "now" \| "cancel" \| "retry"}` | run it within a minute, cancel it, requeue it |
+| `POST /tasks/<id>` `{"action": "now" \| "cancel" \| "retry"}` | make it due under normal hours, cancel it, requeue it |
+| `POST /tasks/<id>` `{"action":"override_hours"}` | override backend hours once for a queued Auto task |
 | `POST /github/suggest` `{"prompt": "..."}` | suggest a default branch without approving a push (App mode) |
 | `POST /tasks/<id>` `{"action":"publish","target":"owner/repo@branch","oid":"..."}` | retry a failed App push for this exact reviewed commit |
 | `POST /tasks/<id>` `{"action": "archive" \| "unarchive"}` | take a finished task off the recent list, or put it back |
@@ -520,7 +539,8 @@ still be downloaded individually. The originals live in
 `/t/<id>` separates **Task details**, **Run settings**, **Attachments** and
 the **Run record**. The prompt and completion criteria expand as you type.
 Use **Show all** to read a long field without scrolling inside it. **Discard**
-resets unsaved changes. Save edits before selecting **Run now**.
+resets unsaved changes. Save edits before selecting **Run now** or
+[**Override hours and run**](#run-an-auto-task-outside-normal-hours).
 
 While a task runs or approaches its scheduled time, the page refreshes every
 30 seconds when visible and near the top. Editing pauses refresh. During a
@@ -876,7 +896,8 @@ The `claude_agent` backend:
   queue tasks for itself
 - stops after 200 turns, or after `timeout` seconds (90 minutes), when its
   whole process group is killed
-- runs inside the subscription window, up to `max_runs_per_night`
+- honors `max_runs_per_night` even when a user overrides the subscription
+  window for an Auto task
 
 It is set up to build small apps in one go: the allowlist covers PyPI, npm,
 crates.io, GitHub and the common front-end CDNs; package caches (`uv`, `pip`,
@@ -1229,7 +1250,7 @@ agent_review = ["codex", "another"]       # the second reads the work when Codex
 ```
 
 The first backend in the list that can run now does the job: one that is
-switched off, outside its `window`, out of runs for the night, or marked down
+switched off, outside its `window` without an override, out of runs for the night, or marked down
 for the run is passed over. For a review or a manager's call, a backend whose
 call fails is also followed by the next. The other roles name one backend.
 

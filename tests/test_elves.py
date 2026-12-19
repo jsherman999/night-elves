@@ -1388,6 +1388,25 @@ class DashboardTests(Base):
         self.assertEqual(lan(f"/tasks/{self.busy}", b'{"action":"save","priority":4}', as_json)[0], 409)
         self.assertEqual(lan("/sms", b"Body=example", form)[0], 404)
 
+    def test_lan_auto_override_on_submit_and_after_classification(self):
+        import ipaddress
+        self.cfg["web"].update(view_lan_control=True)
+        with mock.patch.object(web, "_view_subnet", return_value=ipaddress.ip_network("127.0.0.0/8")):
+            lan = self.start_web(web.make_view_handler(self.cfg, "view-token-1234"))
+        headers = {"Origin": lan.origin, "Content-Type": "application/json"}
+        self.assertIn("id=override-hours", lan("/")[1])
+        code, body, _ = lan("/tasks", b'{"prompt":"example","override_hours":true}', headers)
+        self.assertEqual(code, 201)
+        tid = json.loads(body)["id"]
+        self.assertIsNotNone(json.loads(body)["run_after"])
+        self.assertTrue(db.get(self.conn, tid)["override_hours"])
+        self.assertEqual(lan(f"/tasks/{tid}", b'{"action":"now"}', headers)[0], 200)
+        self.assertTrue(db.classify(self.conn, db.get(self.conn, tid), "agent"))
+        self.assertIn("Override hours and run", lan(f"/t/{tid}")[1])
+        self.assertEqual(lan(f"/tasks/{tid}", b'{"action":"override_hours"}', headers)[0], 200)
+        self.assertTrue(db.get(self.conn, tid)["override_hours"])
+        self.assertEqual(lan("/tasks", b'{"prompt":"x","tier":"agent","override_hours":true}', headers)[0], 400)
+
     def test_lan_controls_recheck_network_and_origin_without_trusting_tokens(self):
         import ipaddress
         self.cfg["web"]["view_lan_control"] = True

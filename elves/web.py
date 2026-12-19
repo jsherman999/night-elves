@@ -152,7 +152,7 @@ def agent_window_notice(cfg: dict, task, now: datetime) -> str:
     """
     if (task["tier"] != "agent" or task["status"] != "queued" or task["pending_review"]
             or ("publish_state" in task.keys() and task["publish_state"] == "retry")
-            or not task["run_after"] or task["run_after"] > db.iso(now)):
+            or task["override_hours"] or not task["run_after"] or task["run_after"] > db.iso(now)):
         return ""
     for offset in range(24):
         hour = (now.hour + offset) % 24
@@ -180,7 +180,7 @@ def task_detail(cfg: dict, conn, task) -> dict:
             "window_notice": notice}
 
 def act(cfg: dict, conn, tid: int, d: dict) -> str:
-    """One change to a task from the web: save (edit fields), now, cancel, retry, archive,
+    """One change to a task from the web: save, now, override_hours, cancel, retry, archive,
     unarchive, resubmit (put it back with more instructions) or guide (ask a frontier model
     what those instructions should be)."""
     action = d.get("action") or "save"
@@ -223,6 +223,9 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
         db.archive(conn, tid, action == "archive")
         return (f"Archived #{tid}; its result is kept and can still be searched and used"
                 if action == "archive" else f"#{tid} is back on the recent list")
+    if action == "override_hours":
+        db.request_override(conn, tid)
+        return f"#{tid} is due now. The next attempt can run outside normal hours. Usage limits still apply."
     if action == "now":
         db.change(conn, tid, ("queued",), run_after=db.iso())
         notice = agent_window_notice(cfg, db.get(conn, tid), datetime.now().astimezone())
@@ -696,7 +699,8 @@ def make_handler(cfg: dict, token: str | None):
                         if d.get("tier") not in (None, "", "auto"):
                             tier = d["tier"]
                         after = run_after(d.get("at") or at)
-                        kw = dict(source="web", tier=tier, run_after=after,
+                        override = d.get("override_hours") in (True, "1")
+                        kw = dict(source="web", tier=tier, run_after=after, override_hours=override,
                                   priority=int(d.get("priority") or priority),
                                   criteria=str(d.get("criteria") or ""), push_target=d.get("push_target"))
                         tid, nfiles = queue(cfg, conn, text, staged, refs, **kw)
@@ -705,6 +709,9 @@ def make_handler(cfg: dict, token: str | None):
                             return self._send(400, {"error": str(e), "message": f"Not queued: {e}"})
                         return self._redirect("/?m=" + quote(f"Not queued: {e}"))
                     msg = queued_msg(tid, after, nfiles, refs)
+                    if override:
+                        after = db.get(conn, tid)["run_after"]
+                        msg += ". Due now. The next attempt can run outside normal hours."
                     named = staged is not None and any(n for _, n in staged.incoming)
                     if not nfiles and (named or any(d.get(k) for k in FILE_FIELDS)):
                         msg += ", but no file came through"  # sent as text, or empty

@@ -75,14 +75,15 @@ def names(cfg: dict, role: str) -> list[str]:
     v = cfg["roles"].get(role) or []
     return [v] if isinstance(v, str) else [n for n in v if n]
 
-def available(name, cfg, conn, state: State | None, run_start: str, now: datetime, down=()) -> bool:
+def available(name, cfg, conn, state: State | None, run_start: str, now: datetime, down=(),
+              *, override_hours=False) -> bool:
     c = cfg["backends"].get(name)
     if not c or not c.get("enabled", True) or name in down:
         return False
     if c["type"] == "anthropic_api":
         return state is not None and state.tonight_left > MIN_USD
     if c["type"] == "command":
-        return (in_window(c.get("window"), now.hour)
+        return ((override_hours or in_window(c.get("window"), now.hour))
                 and db.runs_since(conn, name, run_start) < c.get("max_runs_per_night", 5))
     return True
 
