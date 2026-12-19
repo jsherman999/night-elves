@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib, os, re, subprocess, time, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from . import attachments, backends, db, github_app, policy, publish, push, research, verify, webtools
+from . import attachments, backends, db, github_app, policy, publish, push, research, soak, verify, webtools
 from .backends import BackendError, CeilingError, LoginRequired, SpentError, TimedOut
 
 PLAN_SYS = ("You are planning work that a smaller model will carry out. Do not do the task. "
@@ -278,6 +278,8 @@ class Night:
         return name if db.trial_available(self.conn, name, limit, task["id"]) else None
 
     def route(self, task):
+        if task["tier"] == "job":
+            return policy.Route(None, "panzer_soak", None) if self.cfg["jobs"]["panzer_war"] else None
         if task["pending_review"]:
             # Don't spend another coding turn or escalate when only the review was unavailable.
             if (task["backend"] in self.cfg["backends"]
@@ -311,6 +313,8 @@ class Night:
 
     def process(self, task) -> str:
         """Returns the task's new status, or 'skipped' if nothing can take it tonight."""
+        if task["tier"] == "job":
+            return soak.process(self.cfg, self.conn, task, self.log)
         if task["publish_state"] == "retry":
             if not db.claim(self.conn, task["id"], "running", task):
                 return "skipped"
@@ -907,6 +911,7 @@ class Night:
     def run(self, max_tasks=None, due_only=False) -> dict:
         """due_only: just the scheduled tasks whose time has come (the every-minute job)."""
         stale = db.requeue_stale(self.conn)
+        soak.schedule(self.conn, self.cfg, self.now())
         if stale:
             self.log(f"requeued {stale} task(s) left over from an interrupted run")
         self.deadline = time.monotonic() + self.cfg["limits"]["max_minutes"] * 60

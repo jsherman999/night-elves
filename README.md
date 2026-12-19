@@ -234,6 +234,35 @@ What "at" means:
 - Nightly caps (API allowance, runs per night) count from local midnight, so
   daytime scheduled runs share the same day's allowance with the night run.
 
+### Nightly Panzer War bot games
+
+On the Studio, enable the built-in job in `~/.night-elves/config.toml`.
+
+```toml
+[jobs]
+panzer_war = true
+```
+
+The existing workers schedule a task for 01:00 local time, once per calendar
+date. The next task appears in the queue. **Skip this night** only cancels
+that date. To stop the schedule, turn the setting off and cancel any remaining
+queued game. No model, GitHub credential, push permission or agent checkout is
+needed. The job uses macOS sandbox-exec and Node 26 on the worker.
+
+Each run downloads the public `jsherman999/panzer-war` main archive and uses
+the TypeScript engine and bots directly. The report records the revision and
+flags offline runs that use a cached copy. The 100 games are divided across
+all scenarios, currently five each. Seeds change every night. Any illegal
+move, inconsistent replay, broken board invariant, timeout or unfinished game
+fails the task. The report includes the failing scenario and seed.
+
+To replay one game, open a Panzer War checkout at the report's revision and
+substitute the reported scenario and seed in this command.
+
+```sh
+node --permission --allow-fs-read=. ~/src/night-elves/elves/panzer_soak.mjs s01 1000
+```
+
 ### Web intake
 
 ```sh

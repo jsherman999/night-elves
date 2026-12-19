@@ -500,6 +500,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     was asked for. readonly: the page the view-only listener serves, with nothing to press and
     no files; elsewhere is the full site's address, to point to."""
     tid, status = t["id"], t["status"]
+    job = t["tier"] == "job"
     keys = t.keys()
     publication = t["publish_state"] if "publish_state" in keys else None
     if lan and (t["push_target"] or publication in ("failed", "retry", "sending")):
@@ -513,16 +514,18 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 
     acts = []
     if not readonly:
-        if status == "queued":
+        if status == "queued" and not job:
             acts.append(button("now", "Run now"))
-        if status in ("failed", "cancelled", "done"):
+        if status in ("failed", "cancelled", "done") and not job:
             acts.append(button("retry", "Run again" if status == "done" else "Put back in the queue"))
         if t["archived"]:
             acts.append(button("unarchive", "Unarchive", "quiet"))
         elif status in ("done", "failed", "cancelled"):
             acts.append(button("archive", "Archive", "quiet"))
-        if status in ("queued", "failed"):
+        if status in ("queued", "failed") and not job:
             acts.append(button("cancel", "Cancel task", "danger", f"Cancel #{tid}?"))
+        if job and status == "queued":
+            acts.append(button("cancel", "Skip this night", "danger", f"Skip job #{tid} for this date?"))
         if status in db.ACTIVE:
             acts.append("<p class=mute>Editing is locked during a run.</p>")
     sources = {"cli": "CLI", "web": "Web", "sms": "SMS"}
@@ -578,7 +581,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 <p>Retry this exact reviewed commit without running the coding agent again.
 <a href=/github>Check App access</a></p><button>Retry push only</button></form>"""
         main.append(f'<section class="card github"><h2>{label}</h2><p>{e(target)} · {commit}</p>{retry}</section>')
-    if readonly or status not in db.EDITABLE:
+    if job or readonly or status not in db.EDITABLE:
         about = f'<div class=read>{e(t["prompt"])}</div>'
         if t["criteria"]:
             about += f'<div class=label>Done when</div><div class=read>{e(t["criteria"])}</div>'
@@ -623,13 +626,17 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
             files = (f"<div class=imgs>{''.join(images)}</div>" if images else "") + "".join(links)
         side.append(f"<section class=card><h2>{icon('clip')}Attachments</h2>{files}</section>")
 
-    if detail is not None:
+    if job:
+        side.append("<section class=card><h2>Nightly job</h2><p>100 bot games at 01:00 local time. "
+                    "Each night has its own result. Skipping a night leaves later nights scheduled. "
+                    "No model calls or API charges.</p></section>")
+    elif detail is not None:
         side.append(run_record(t, detail))
     if readonly:
         where = (f"<a href='{e(elsewhere.rstrip('/'))}/t/{tid}'>the main site</a>"
                  if elsewhere else "the main site")
         side.append(f"<p class=hint>Read-only access. Open {where} to change this task.</p>")
-    elif status not in db.ACTIVE:
+    elif not job and status not in db.ACTIVE:
         ran = bool(result or t["last_error"] or t["feedback"])
         pending = bool(guide and guide["state"] == "pending")
         queued = status == "queued"

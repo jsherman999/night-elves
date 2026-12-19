@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS spend (
 );
 CREATE INDEX IF NOT EXISTS spend_ts ON spend(backend, ts);
 """
-TIERS = ("auto", "local", "frontier", "agent")
+TIERS = ("auto", "local", "frontier", "agent")  # 'job' is reserved for internal schedules
 ACTIVE = ("planning", "running", "review")  # a run is working on it; hands off
 EDITABLE = ("queued", "failed", "cancelled")
 
@@ -138,6 +138,8 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
     t = get(conn, task_id)
     if t is None:
         raise LookupError(f"no task #{task_id}")
+    if t["tier"] == "job" and fields != {"status": "cancelled"}:
+        raise ValueError("Scheduled jobs can only be cancelled or archived.")
     _check(fields.get("prompt"), fields.get("priority"), fields.get("tier"),
            json.loads(t["files"] or "[]"), vision)
     if "prompt" in fields:
