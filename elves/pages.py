@@ -509,6 +509,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     tid, status = t["id"], t["status"]
     job = t["tier"] == "job"
     repair = t["source"] == db.REPAIR
+    release = (detail or {}).get("release")
     keys = t.keys()
     publication = t["publish_state"] if "publish_state" in keys else None
     if lan and (t["push_target"] or publication in ("failed", "retry", "sending")):
@@ -529,7 +530,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
                 acts.append(button("now", "Run now"))
                 if db.can_override(t):
                     acts.append(button("override_hours", "Override hours and run", "quiet"))
-        if status in ("failed", "cancelled", "done") and not job:
+        if status in ("failed", "cancelled", "done") and not job and not (release and status == "done"):
             acts.append(button("retry", "Run again" if status == "done" else "Put back in the queue"))
         if t["archived"]:
             acts.append(button("unarchive", "Unarchive", "quiet"))
@@ -589,8 +590,21 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         note = (f'<a href="/t/{parent}">Original soak #{parent}</a> · '
                 "The host replays the failures, tests the proposed fix and repeats all 100 games.")
         download = ""
+        if release:
+            oid = e(release["oid"])
+            note += f' Reviewed by {e(release["reviewer"])}. '
+            if release["state"] == "ready":
+                note += "The reviewed commit is waiting to be pushed."
+            else:
+                note += (f'<a href="https://github.com/jsherman999/panzer-war/commit/{oid}">{oid[:10]}</a>'
+                         ' pushed to main. ')
+                note += ('<a href="https://jsherman999.github.io/panzer-war/">Live game verified</a>.'
+                         if release["state"] == "verified" else "Live verification is outstanding.")
+        elif (detail or {}).get("auto_publish") and status != "done":
+            note += " After independent approval, Night Elves will publish the fix and verify the live game."
         if status == "done":
-            note += " Independent review passed. The patch is ready for your review and has not been published."
+            if not release:
+                note += " Independent review passed. The patch is ready for your review and has not been published."
             if not readonly:
                 download = (f'<p><a href="/t/{tid}/artifacts/file/panzer-repair.patch" download>'
                             'Download tested patch</a></p>')
@@ -707,6 +721,11 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         else:
             main.append(f"<section class=card><h2>{icon('result')}Result</h2>"
                         f"<div class=md>{shown}</div>{switch}</section>")
+    if (detail or {}).get("live"):  # the workflow, with the step the run is at lit
+        if status in db.ACTIVE or status == "queued":
+            main.insert(0, detail["live"])
+        else:
+            main.append(detail["live"])
     if shots and not readonly:
         main.append("<section class=card><h2>Images in the workspace</h2><div class=imgs>" + "".join(
             f"<a href=/t/{tid}/w/{e(quote(s))}><img src=/t/{tid}/w/{e(quote(s))} alt='{e(s)}' "

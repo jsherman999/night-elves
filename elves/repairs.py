@@ -202,7 +202,7 @@ def _project_check(cfg, row, edits, *, original):
         return out
 
 
-def check(cfg, conn, tid, work):
+def check(cfg, conn, tid, work, *, verified=None):
     """Only the host can certify a repair. Agent CHECK text is never executed here."""
     notes = []
     try:
@@ -218,6 +218,7 @@ def check(cfg, conn, tid, work):
                 if signature(soak._node(cfg, root, sid, str(seed))) != row["signature"]:
                     raise ValueError(f"Original failure no longer reproduces for {sid} {seed}.")
             notes.append(f"Reproduced on {row['revision']} · {row['signature']}")
+            outcomes = []
             for name, content in edits.items():
                 (root / name).write_text(content)
             for sid, seed in cases:
@@ -225,6 +226,7 @@ def check(cfg, conn, tid, work):
                 if not isinstance(game, dict) or game.get("winner") not in ("german", "allied", "draw"):
                     raise ValueError(f"Replay failed for {sid} {seed}. {str(game)[:400]}")
                 notes.append(f"Fixed replay · {sid} {seed}")
+                outcomes.append((sid, seed, game["winner"]))
             failure = _project_check(cfg, row, edits, original=True)
             notes.append("Regression failed on original code as expected.\n\n```\n" + failure[-1000:] + "\n```")
             output = _project_check(cfg, row, edits, original=False)
@@ -239,7 +241,11 @@ def check(cfg, conn, tid, work):
         with tempfile.NamedTemporaryFile(mode="w", dir=work, delete=False) as f:
             f.write(patch)
         Path(f.name).replace(work / PATCH)
-        notes.append(f"Local patch for review · {PATCH} · SHA-256 {hashlib.sha256(patch.encode()).hexdigest()}")
+        digest = hashlib.sha256(patch.encode()).hexdigest()
+        notes.append(f"Patch for review · {PATCH} · SHA-256 {digest}")
+        if verified is not None:
+            # Only pass host-checked bytes. Never reread edits from the agent to publish them.
+            verified.update(edits=edits, digest=digest, games=outcomes, revision=row["revision"])
         return True, "\n\n".join(notes), ""
     except (OSError, ValueError, RuntimeError) as exc:
         why = f"Panzer War verification stopped. {exc}"

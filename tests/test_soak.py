@@ -2,7 +2,7 @@
 import copy, io, json, shutil, subprocess, tarfile, tempfile, unittest
 from datetime import date, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from elves import config, db, pages, soak, web
 from elves.dispatcher import Night
 
@@ -13,7 +13,8 @@ class SoakTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.cfg = copy.deepcopy(config.DEFAULTS)
-        self.cfg["paths"].update(db=str(self.root / "queue.db"), results=str(self.root / "results"))
+        self.cfg["paths"].update(db=str(self.root / "queue.db"), results=str(self.root / "results"),
+                                 work=str(self.root / "work"))
         self.cfg["jobs"]["panzer_war"] = True
         self.conn = db.connect(self.cfg["paths"]["db"])
         self.addCleanup(self.conn.close)
@@ -37,7 +38,7 @@ class SoakTests(unittest.TestCase):
         self.assertEqual(queued["run_after"], db.iso(datetime(2026, 12, 19, 1)))
         self.assertEqual(self.tick()["done"], 1)
         self.tick(due=False)
-        run.assert_called_once_with(self.cfg, date(2026, 12, 19))
+        run.assert_called_once_with(self.cfg, date(2026, 12, 19), progress=ANY)
         tomorrow, today = db.list_tasks(self.conn)
         self.assertEqual(tomorrow["status"], "queued")
         self.assertEqual(tomorrow["run_after"], db.iso(datetime(2026, 12, 20, 1)))
@@ -65,7 +66,7 @@ class SoakTests(unittest.TestCase):
         self.tick()
         run.assert_not_called()
         self.tick(20)
-        run.assert_called_once_with(self.cfg, date(2026, 12, 20))
+        run.assert_called_once_with(self.cfg, date(2026, 12, 20), progress=ANY)
         self.assertEqual(db.get(self.conn, tid)["status"], "cancelled")
 
     @patch("elves.soak.run", side_effect=OSError("offline"))

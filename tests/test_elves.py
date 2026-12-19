@@ -436,7 +436,8 @@ class DispatchTests(Base):
             self.assertIn(part, codex.calls[0][0])
         self.assertIn("This continues your earlier work", la.calls[1][0])
         self.assertIn("left you this note:\ninv.py is finished.", la.calls[1][0])
-        self.assertEqual(os.listdir(os.path.join(self.tmp, "work")), [str(tid)])  # note used up
+        self.assertCountEqual(os.listdir(os.path.join(self.tmp, "work")),
+                              [str(tid), f"{tid}.session.log"])  # handoff note used up
         # A run that printed nothing before it stopped is handed over too; one that never
         # started (no tokens, not a timeout) is not.
         quiet = db.add_task(self.conn, "quiet job", tier="agent")

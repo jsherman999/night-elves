@@ -1,0 +1,1 @@
+{"name":"night-elves-e2e","private":true,"type":"module","scripts":{"test":"node live.test.mjs"},"devDependencies":{"playwright":"^1.65.0"}}

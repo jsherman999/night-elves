@@ -97,7 +97,7 @@ def _node(cfg, root, *args):
     return json.loads(output)
 
 
-def run(cfg, day, *, repair=None):
+def run(cfg, day, *, repair=None, progress=None):
     with tempfile.TemporaryDirectory(prefix="panzer-") as work:
         root = Path(work)
         cache = Path(cfg["paths"]["db"]).with_name("panzer-war.tar.gz")
@@ -109,7 +109,7 @@ def run(cfg, day, *, repair=None):
                 or len(set(ids)) != len(ids)):
             raise ValueError("Invalid Panzer War scenario list")
         cases = []
-        report, error = _games(cfg, root, ids, day, sha, cached, cases=cases)
+        report, error = _games(cfg, root, ids, day, sha, cached, cases=cases, progress=progress)
         if error and repair:
             report += "\n\n## Automatic repairs\n\n"
             if cached:
@@ -125,7 +125,7 @@ def run(cfg, day, *, repair=None):
         return report, error
 
 
-def _games(cfg, root, ids, day, sha, cached, *, cases=None):
+def _games(cfg, root, ids, day, sha, cached, *, cases=None, progress=None):
     first = (day - date(2025, 1, 1)).days * GAMES + 1
     counts, failures, moves = Counter(), [], 0
     table = ["| Scenario | Seeds | Allied | German | Draw | Failed |", "|---|---|---|---|---|---|"]
@@ -159,6 +159,8 @@ def _games(cfg, root, ids, day, sha, cached, *, cases=None):
                 scores["failed"] += 1
                 failures.append(f"- `{sid} {seed}` · " + " ".join(str(exc).split()))
         counts.update(scores)
+        if progress:
+            progress(f"{sum(counts.values())}/{GAMES} games played · {sid} complete · {len(failures)} failed")
         table.append(f"| {sid} | {first}–{first+n-1} | {scores['allied']} | {scores['german']} "
                      f"| {scores['draw']} | {scores['failed']} |")
         first += n
@@ -189,6 +191,10 @@ def process(cfg, conn, task, log):
         return "skipped"
     start = time.monotonic()
     log(f"#{tid} starting Panzer War bot games")
+    from . import live
+    live.set_stage(cfg, conn, tid, "game_soak", "Playing 100 Panzer War bot games")
+    def progress(label):
+        live.set_stage(cfg, conn, tid, "game_soak", label)
     db.update(conn, tid, backend="panzer_soak")
     try:
         day = datetime.fromisoformat(task["run_after"]).astimezone().date()
@@ -196,9 +202,9 @@ def process(cfg, conn, task, log):
             from . import repairs
             def queue(root, sha, cache, cases):
                 return repairs.queue(cfg, conn, task, day, root, sha, cache, cases)
-            report, error = run(cfg, day, repair=queue)
+            report, error = run(cfg, day, repair=queue, progress=progress)
         else:
-            report, error = run(cfg, day)
+            report, error = run(cfg, day, progress=progress)
     except Exception as exc:  # Isolate job failures from the rest of the queue.
         error = f"Soak interrupted. {type(exc).__name__} · {str(exc)[:600]}"
         report = "## Panzer War could not complete\n\n" + error

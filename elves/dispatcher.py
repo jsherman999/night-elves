@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib, os, re, subprocess, time, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from . import attachments, backends, db, github_app, policy, publish, push, repairs, research, soak, verify, webtools
+from . import attachments, backends, db, github_app, live, policy, publish, push, releases, repairs, research, soak, verify, webtools
 from .backends import BackendError, CeilingError, LoginRequired, SpentError, TimedOut
 
 PLAN_SYS = ("You are planning work that a smaller model will carry out. Do not do the task. "
@@ -159,7 +159,8 @@ def plan_criteria(plan: str) -> str:
 
 class Night:
     def __init__(self, cfg, conn, backends, now_fn=None, log=print):
-        self.cfg, self.conn, self.backends, self.log = cfg, conn, backends, log
+        self.cfg, self.conn, self.backends = cfg, conn, backends
+        self._print = log
         self.now = now_fn or (lambda: datetime.now().astimezone())
         self.run_start = db.iso(self.now())
         self.deadline = None
@@ -174,6 +175,32 @@ class Night:
         self.again: set[int] = set()  # ran out of time; continue once the others have had a turn
         self.slow: dict[tuple[int, str], int] = {}  # (task, backend): times out of time, this run
         self.stats = {"done": 0, "failed": 0, "retried": 0, "skipped": 0}
+
+    def log(self, line: str) -> None:
+        """The run's log, and the session log of each task the line names."""
+        self._print(line)
+        if match := re.match(r"\s*#(\d{1,18})\b", line):
+            live.event(self.cfg, int(match[1]), line.strip())
+
+    def stage(self, tid, node, label="", backend=None) -> None:
+        """Record the step of the workflow a task is at, for its page (see live.py)."""
+        try:
+            live.set_stage(self.cfg, self.conn, tid, node, label, backend)
+        except Exception as e:  # watching must never stop the work
+            self._print(f"  #{tid}: could not record its stage ({e})")
+
+    def _answer_node(self, task, executor, send=()) -> str:
+        """The box of the written-answer figure that a call to this executor is."""
+        roles = self.cfg["roles"]
+        if executor and executor in (roles.get("frontier_api"), *policy.names(self.cfg, "frontier_sub")):
+            escalated = (task["tier"] != "frontier" and
+                         task["attempts"] >= self.cfg["limits"]["escalate_after"])
+            return "escalate" if escalated else "frontier"
+        kinds = {f["kind"] for f in attachments.files(task)}
+        return "vision" if send or kinds & attachments.VISUAL else "local_answer"
+
+    def _agent_node(self, executor) -> str:
+        return "agent_local" if policy.is_local_agent(self.cfg, executor) else "agent_claude"
 
     def state(self):
         return policy.snapshot(self.cfg, self.conn, self.now(), self.period_start)
@@ -197,6 +224,12 @@ class Night:
                 raise CeilingError(f"stopped at the per-task spending limit: ${used:.2f} of API "
                                    f"credit used, limit ${cap:.2f} ([budget] max_usd_per_task)")
             kw["budget_usd"] = cap - used
+        stream = None
+        if isinstance(self.backends[name], backends.Command):
+            stream = live.Stream(self.cfg, task_id, self.cfg["backends"].get(name, {}).get("output", "text"))
+            kw["live"] = stream
+        live.event(self.cfg, task_id, f"{name}: {role} call started"
+                   + (f" in {cwd}" if cwd else "") + (f", {len(files)} file(s) attached" if files else ""))
         t0 = time.monotonic()
         def spent(res, event=None):
             kind = "recovery" if role == "execute" and task_id in self.recovering else role
@@ -204,8 +237,14 @@ class Night:
                             res.usd, ts=db.iso(self.now()), est_usd=res.est_usd,
                             secs=round(time.monotonic() - t0, 1))
         try:
-            res = self.backends[name].run(prompt, system, **kw)
+            try:
+                res = self.backends[name].run(prompt, system, **kw)
+            finally:
+                if stream:
+                    stream.close()
         except BackendError as e:
+            live.event(self.cfg, task_id, f"{name}: {role} call failed after "
+                       f"{time.monotonic() - t0:.0f} s: {' '.join(str(e).split())[:500]}")
             if isinstance(e, LoginRequired):
                 self.login_down.add(name)
                 spent(e.result, "login")
@@ -225,6 +264,10 @@ class Night:
             raise
         self.errors[name] = 0
         spent(res)
+        live.event(self.cfg, task_id, f"{name}: {role} call finished in {time.monotonic() - t0:.0f} s, "
+                   f"{res.tokens_in} tokens in, {res.tokens_out} out")
+        if stream is None and res.text.strip():
+            live.append(self.cfg, task_id, f"-- {name} replied --\n{live._clip(res.text.strip(), 20000)}")
         if not res.text.strip():
             raise BackendError(f"{name}: empty response")
         return res.text
@@ -253,6 +296,7 @@ class Night:
         for candidate in dict.fromkeys((name, self.cfg["roles"]["local"])):
             if not self.ok(candidate, task=task):
                 continue
+            self.stage(task["id"], "classify", f"{candidate} is sizing it up", candidate)
             try:
                 reply = self.call(candidate, task["id"], "classify", f"Task:\n{task['prompt']}",
                                   CLASSIFY_SYS)
@@ -260,6 +304,8 @@ class Night:
                     break
             except BackendError as e:
                 self.log(f"  #{task['id']}: classifier {candidate} failed ({e})")
+            finally:
+                self.stage(task["id"], None)
         else:
             return task
         m = NEEDS.search(reply.upper())
@@ -320,18 +366,35 @@ class Night:
     def process(self, task) -> str:
         """Returns the task's new status, or 'skipped' if nothing can take it tonight."""
         if task["tier"] == "job":
-            return soak.process(self.cfg, self.conn, task, self.log)
+            try:
+                return soak.process(self.cfg, self.conn, task, self.log)
+            finally:
+                self.stage(task["id"], None)
         if task["source"] == db.REPAIR and (task["tier"] != "agent" or task["push_target"]
                                             or task["publish_state"]):
             if not db.claim(self.conn, task["id"], "running", task):
                 return "skipped"
             db.update(self.conn, task["id"], status="failed", last_error="Repairs must be local agent tasks.")
             return "failed"
+        if task["source"] == db.REPAIR and releases.get(self.conn, task["id"]):
+            tid = task["id"]
+            if (not self.cfg["jobs"]["panzer_publish"] or not self.cfg["jobs"]["panzer_repair"]
+                    or not db.claim(self.conn, tid, "running", task)):
+                return "skipped"
+            started = time.monotonic()
+            try:
+                return releases.advance(self.cfg, self.conn, tid, self.now, self.stage)
+            finally:
+                db.add_secs(self.conn, tid, round(time.monotonic() - started, 1))
+                self.stage(tid, None)
         if task["publish_state"] == "retry":
             if not db.claim(self.conn, task["id"], "running", task):
                 return "skipped"
             db.update(self.conn, task["id"], publish_state="sending")
-            return self._publish(task["id"])
+            try:
+                return self._publish(task["id"])
+            finally:
+                self.stage(task["id"], None)
         task = self.size_up(task)
         if task is None:
             return "skipped"
@@ -348,16 +411,21 @@ class Night:
             self.log(f"  #{tid} using one reviewed local turn after a login failure")
             self.recovering.add(tid)
             self.held.add(tid)
+        self.stage(tid, "pickup", f"Picked up: plan={r.planner or '-'}, exec={r.executor}, "
+                   f"review={r.reviewer or '-'}", r.executor)
         t0 = time.monotonic()
         try:
             return self._process(task, r)
         finally:
             db.add_secs(self.conn, tid, round(time.monotonic() - t0, 1))
+            self.stage(tid, None)
+            live.event(self.cfg, tid, f"== run over: {db.get(self.conn, tid)['status']}")
 
     def _app_push(self, task):
         return bool(task["push_target"] and self.cfg["push"].get("github_app"))
 
     def _publish(self, tid):
+        self.stage(tid, "agent_done", "Publishing the reviewed commit to GitHub")
         task = db.get(self.conn, tid)
         target, oid, stage = (task[k] for k in ("publish_target", "publish_oid", "publish_stage"))
         try:
@@ -404,6 +472,8 @@ class Night:
             if attachments.files(task) and not task["pending_review"]:
                 prompt, cwd, send = self._attach(task, r.executor, prompt, work, cwd)
             if r.planner:
+                self.stage(tid, self._answer_node(task, r.executor, send),
+                           f"{r.planner} is writing a plan for {r.executor}", r.planner)
                 plan = self.call(r.planner, tid, "plan", prompt, PLAN_SYS)
                 prompt += f"\n\nPlan to follow:\n{plan}"
                 crit = crit or plan_criteria(plan)
@@ -412,6 +482,8 @@ class Night:
                 if plan := self._agent_plan(task, r.executor, prompt, work):
                     prompt += f"\n\nA plan to follow, written for this task:\n{plan}"
                     crit = crit or plan_criteria(plan)
+                if task["pending_review"]:
+                    live.event(self.cfg, tid, "Saved work is waiting for a review; no new agent turn")
                 try:
                     answer = task["pending_review"] or self._agent(task, r.executor, prompt, cwd)
                 except TimedOut as stopped:
@@ -445,10 +517,13 @@ class Night:
                         reason = str(exc) if isinstance(exc, ValueError) else "Cannot inspect the clone."
                         db.update(self.conn, tid, pending_review=None)
                         return self._retry(task, error=NOT_ACCEPTED + reason, feedback=reason)
+                verified = {}
                 if repair and verify.contract(answer)[0] == "DONE":
-                    ok, check, feedback = repairs.check(self.cfg, self.conn, tid, work)
+                    self.stage(tid, "check", "Replaying the bug, running project checks and repeating the soak")
+                    ok, check, feedback = repairs.check(self.cfg, self.conn, tid, work, verified=verified)
+                    live.event(self.cfg, tid, check)
                 else:
-                    ok, check, feedback = self._verify(r.executor, work, answer)
+                    ok, check, feedback = self._verify(r.executor, work, answer, tid)
                 review, reviewer = "", None
                 if ok:
                     review, reviewer = self._agent_review(task, r.executor, work, answer,
@@ -463,9 +538,12 @@ class Night:
                                        error=NOT_ACCEPTED + feedback.split("\n")[0][:200])
                 if repair:
                     if not reviewer or reviewer == r.executor or not passed(review):
-                        raise BackendError("A local repair needs an independent PASS verdict.")
+                        raise BackendError("A repair needs an independent PASS verdict.")
                     self._write_result(task, r.executor, answer, work, check=check,
                                        review=review, reviewer=reviewer)
+                    if self.cfg["jobs"]["panzer_publish"]:
+                        return releases.start(self.cfg, self.conn, task, work, verified, r.executor,
+                                              reviewer, self.now, self.stage)
                     return self._done(task)
                 if self._app_push(task):
                     if not candidate or not reviewer or reviewer == r.executor or not passed(review):
@@ -498,6 +576,9 @@ class Night:
                 return self._done(task)
             if task["feedback"]:
                 prompt += f"\n\nA previous attempt was rejected. Reviewer feedback:\n{task['feedback']}"
+            self.stage(tid, self._answer_node(task, r.executor, send),
+                       f"{r.executor} is answering" + (" (researching on the web)"
+                       if policy.local_search(self.cfg, r.executor) else ""), r.executor)
             if policy.local_search(self.cfg, r.executor):
                 answer, r.executor = self._research(task, r.executor, prompt, send)
                 db.update(self.conn, tid, backend=r.executor)
@@ -567,6 +648,7 @@ class Night:
         prompt = f"Task:\n{self._brief(task)}{done_when}\n\nResult:\n{answer}"
         for i, name in enumerate(names):
             db.update(self.conn, tid, status="review")
+            self.stage(tid, "review", f"{name} is checking the answer", name)
             try:
                 reply = self.call(name, tid, "review", prompt, REVIEW_SYS)
                 if not verdict(reply):
@@ -603,6 +685,13 @@ class Night:
             in_work = self.cfg["backends"].get(name, {}).get("type") == "command"
             if inspect and not in_work:
                 continue  # a text-only reviewer cannot inspect the committed tree
+            if kind == "review":
+                self.stage(tid, "agent_review", f"{name} is reading the workspace", name)
+            elif kind == "handoff":
+                self.stage(tid, "handoff", f"{name} is writing a handoff note", name)
+            else:
+                self.stage(tid, self._agent_node(executor),
+                           f"{name} is writing a plan for {executor}", name)
             try:
                 reply = self.call(name, tid, kind, prompt, system,
                                   cwd=str(work) if in_work else None)
@@ -640,9 +729,13 @@ class Night:
         prompt = (f"Task:\n{self._brief(task)}{done_when}\n\nThe end of the agent's reply:\n"
                   f"{answer.strip()[-3000:]}\n\nIts check, as night-elves ran it:\n{check}")
         if task["source"] == db.REPAIR:
-            prompt += (f"\n\nInspect {repairs.PATCH} in this workspace. It is a local proposal. "
+            prompt += (f"\n\nInspect {repairs.PATCH} in this workspace against the host checks. "
                        "Reject weakened rules, special cases for seeds, test bypasses, changes "
                        "outside the reported bug or tests that fail for the wrong reason.")
+            if self.cfg["jobs"]["panzer_publish"]:
+                prompt += (" A PASS authorizes automatic publication of this exact tested patch "
+                           "to jsherman999/panzer-war main. Inspect all changes for unintended "
+                           "behavior, private data, new network activity and unsafe code.")
         if candidate:
             folder, oid = candidate
             prompt += (f"\n\nInspect {oid} in {folder!r} for {task['push_target']}. "
@@ -800,6 +893,10 @@ class Night:
         err = (task["last_error"] or "").lower()
         spoiled = any(s.lower() in err for s in c.get("new_session_on", []))
         note = self._handoff(task, executor, cwd)
+        attempt = task["attempts"] + 1
+        self.stage(tid, self._agent_node(executor), f"{executor} is working on it (attempt "
+                   f"{attempt}{', continuing its session' if resume and sid and held == executor and not spoiled else ''})",
+                   executor)
         if resume and sid and held == executor and not spoiled:
             why = self._why(task) or ("The task was queued again, and may have been edited. "
                                       "Check your earlier work against it and finish what's left.")
@@ -821,7 +918,7 @@ class Night:
             prompt += f"\n\nEarlier attempts left their files in this workspace.\n\n{why}"
         return self.call(executor, tid, "execute", prompt, system, cwd=str(cwd), args=args)
 
-    def _verify(self, executor, work: Path, answer: str) -> tuple[bool, str, str]:
+    def _verify(self, executor, work: Path, answer: str, tid=None) -> tuple[bool, str, str]:
         """Hold the agent to its STATUS and CHECK lines. Returns (accepted, a note for the
         result file, feedback for the next attempt if not accepted)."""
         status, check = verify.contract(answer)
@@ -838,13 +935,19 @@ class Night:
             return False, note, note
         limit = self.cfg["limits"]["check_timeout"]
         env = backends.environ(self.cfg["backends"].get(executor, {}), str(work))
+        if tid is not None:
+            self.stage(tid, "check", f"night-elves is running the CHECK: {check[:120]}")
         try:
             code, out = verify.run_check(check, work, env, limit, verify.secrets(self.cfg))
         except (OSError, ValueError) as e:
             note = f"Could not run the check in the sandbox: {e}"
+            if tid is not None:
+                live.event(self.cfg, tid, note)
             return False, note, note
         what = f"timed out after {limit} s" if code is None else f"exited {code}"
         note = f"`{check}` {what}.\n\n```\n{out or '(no output)'}\n```"
+        if tid is not None:
+            live.event(self.cfg, tid, f"check {what}\n{out or '(no output)'}")
         if code == 0:
             return True, note, ""
         return (False, note, f"You reported STATUS: DONE, but your check `{check}` {what} when "

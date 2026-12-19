@@ -187,6 +187,8 @@ class AnthropicAPI:
             raise SpentError(f"{self.name}: {why}", Result("", tin, tout, usd))
         return Result(text, tin, tout, usd)
 
+LIVE_POLL = 2  # seconds between looks at a command's output while something follows it
+
 def _workspace(cwd):
     """Ignore agent session logs, caches and build churn when looking for progress."""
     files = {}
@@ -226,8 +228,10 @@ class Command:
     It runs in its own process group, so a timeout also kills anything it started."""
     def __init__(self, name, c):
         self.name, self.c = name, c
-    def run(self, prompt, system=None, cwd=None, args=(), deadline=None) -> Result:
-        """args: extra arguments put after argv, such as a session id."""
+    def run(self, prompt, system=None, cwd=None, args=(), deadline=None, live=None) -> Result:
+        """args: extra arguments put after argv, such as a session id. live: called with
+        each new piece of stdout (and stderr) as it arrives, every LIVE_POLL seconds, so a
+        task's page can follow the run (see live.Stream)."""
         full = f"{system}\n\n{prompt}" if system else prompt
         argv = [os.path.expanduser(a) if a.startswith("~/") else a for a in self.c["argv"]]
         as_arg = any("{prompt}" in a for a in argv)
@@ -243,7 +247,7 @@ class Command:
         stall = self.c.get("stall_timeout", 0) if cwd else 0
         snapshot = _workspace(cwd) if stall else None
         seen, consumed = set(), 0
-        started = last = time.monotonic()
+        started = last = looked = time.monotonic()
         if deadline is not None:
             limit = min(limit, deadline - started)
             if limit <= 0:
@@ -256,20 +260,43 @@ class Command:
             raise BackendError(f"{self.name}: {e}") from e
         reason = f"timed out after {limit:g} s"
         pending = None if as_arg else full
+        shown = {"out": 0, "err": 0}  # bytes of each already passed to live
+        def feed(out, err):
+            if live is None:
+                return
+            for key, data in (("out", out), ("err", err)):
+                if isinstance(data, str):
+                    data = data.encode()
+                data = data or b""
+                if len(data) > shown[key]:
+                    try:
+                        live(data[shown[key]:].decode(errors="replace"))
+                    except Exception:  # watching the run must never break it
+                        pass
+                    shown[key] = len(data)
         try:
             while True:
                 now = time.monotonic()
                 wait = started + limit - now
                 if stall:
                     wait = min(wait, 30, stall / 4, last + stall - now)
+                if live is not None:
+                    wait = min(wait, LIVE_POLL)
                 try:
                     out, err = p.communicate(pending, timeout=max(0.001, wait))
+                    feed(out, err)
                     break
                 except subprocess.TimeoutExpired as partial:
                     pending = None  # communicate retains unconsumed input across polls
                     now = time.monotonic()
-                    if not stall or now >= started + limit:
+                    feed(partial.stdout, partial.stderr)
+                    if now >= started + limit or (not stall and live is None):
                         raise
+                    if not stall:
+                        continue
+                    if now - looked < min(30, stall / 4) and now - last < stall:
+                        continue  # polled early for live output; the workspace can wait
+                    looked = now
                     current = _workspace(cwd)
                     # communicate returns all stdout so far. Parse only complete new events.
                     data = partial.stdout or b""

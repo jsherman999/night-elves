@@ -7,7 +7,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 import ipaddress, secrets, socket, sys, threading
-from . import artifacts, attachments, dash, db, github_app, guide, pages, policy, publish, when, workflow
+from . import artifacts, attachments, dash, db, github_app, guide, live, pages, policy, publish, releases, when, workflow
 
 MAX_BODY = 64 * 1024
 MAX_FIELD = 1024 * 1024  # a non-file field of a multipart upload (the prompt)
@@ -69,6 +69,7 @@ TASK_PATH = re.compile(r"^/(t|tasks)/(\d+)$")
 FILE_PATH = re.compile(r"^/(t|tasks)/(\d+)/f/(\d+)$")
 ARTIFACT_PATH = re.compile(r"^/t/([0-9]{1,18})/artifacts(?:/(.*))?$")
 WORK_PATH = re.compile(r"^/t/(\d+)/w/(.+)$")  # an image an agent saved in its workspace
+LIVE_PATH = re.compile(r"^/t/(\d+)/live$")  # where a run is, and its session log so far
 
 def read_multipart(rfile, length: int, boundary: str, new_file, parts: list | None = None) -> dict:
     """Stream a multipart/form-data body. File parts are written straight to the paths
@@ -163,8 +164,10 @@ def agent_window_notice(cfg: dict, task, now: datetime) -> str:
         if route:
             if not offset:
                 return ""
+            hint = (" Auto selected Agent. Choose “Override hours and run” for one immediate attempt."
+                    if db.can_override(task) else "")
             return (f"Waiting for {route.executor}. Its next run window opens at {hour:02d}:00 "
-                    "on the Studio. Run now still respects this window.")
+                    "on the Studio. Run now still respects this window." + hint)
     return ""
 
 def task_detail(cfg: dict, conn, task) -> dict:
@@ -176,8 +179,28 @@ def task_detail(cfg: dict, conn, task) -> dict:
     except OSError:
         text = ""
     notice = agent_window_notice(cfg, task, datetime.now().astimezone())
+    release = releases.get(conn, tid) if task["source"] == db.REPAIR else None
     return {"calls": dash.task_calls(conn, tid), "log": dash.task_log(cfg, tid), "plan": text,
-            "window_notice": notice}
+            "window_notice": notice if not release else None, "release": release,
+            "auto_publish": cfg["jobs"]["panzer_publish"],
+            "live": workflow.live_figure(cfg, task, live.stage(task, release))}
+
+def live_json(cfg: dict, conn, tid: int, query: dict) -> dict | None:
+    """/t/<id>/live?from=N: the step a task is at and the session log from byte N on (its end
+    part when N is -1 or missing). None for a task that doesn't exist."""
+    t = db.get(conn, tid)
+    if t is None:
+        return None
+    try:
+        offset = int(query.get("from", ["-1"])[0])
+    except ValueError:
+        offset = -1
+    text, nxt, skipped = live.read(cfg, tid, offset)
+    where = live.stage(t, releases.get(conn, tid) if t["source"] == db.REPAIR else None)
+    if where:
+        where["status"] = t["status"]
+    return {"id": tid, "status": t["status"], "stage": where, "text": text, "next": nxt,
+            "skipped": skipped}
 
 def act(cfg: dict, conn, tid: int, d: dict) -> str:
     """One change to a task from the web: save, now, override_hours, cancel, retry, archive,
@@ -198,7 +221,7 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
         if t["tier"] == "job":
             raise ValueError("Scheduled jobs can only be cancelled or archived.")
         if t["source"] == db.REPAIR:
-            raise ValueError("Soak repairs have fixed instructions and stay local for review.")
+            raise ValueError("Soak repairs have fixed instructions and a host-controlled publication policy.")
         if action == "guide":
             return guide.start(cfg, conn, t, result_text(cfg, t))
         extra = str(d.get("extra") or "").strip()
@@ -511,6 +534,14 @@ def make_handler(cfg: dict, token: str | None):
                 pass
             return self._send(404, pages.export_notice(tid, "This artifact is unavailable."), HTML)
 
+        def _live(self, tid, query):
+            conn = db.connect(cfg["paths"]["db"])
+            try:
+                d = live_json(cfg, conn, tid, query)
+            finally:
+                conn.close()
+            return self._send(200, d) if d else self._send(404, {"error": "no such task"})
+
         def _github(self, u):
             if not token or not cfg["push"].get("github_app"):
                 return self._send(404, {"error": "App publishing is disabled"})
@@ -576,6 +607,10 @@ def make_handler(cfg: dict, token: str | None):
                 if not browser:
                     return self._redirect("/")
                 return self._artifact(int(w.group(1)), "image/" + w.group(2), {})
+            if lv := LIVE_PATH.match(u.path):
+                if not browser:
+                    return self._send(401, {"error": "unauthorized"})
+                return self._live(int(lv.group(1)), parse_qs(u.query))
             m = TASK_PATH.match(u.path) or FILE_PATH.match(u.path)
             if u.path in ICON_PATHS:  # no sign-in: iOS fetches it when adding to the Home Screen
                 return self._send(200, ICON.read_bytes(), "image/png",
@@ -599,7 +634,8 @@ def make_handler(cfg: dict, token: str | None):
             if u.path == "/workflow":  # the flowcharts of how a task is worked
                 if not browser:
                     return self._redirect("/")
-                return self._send(200, workflow.render(cfg), HTML)
+                page = workflow.preview if parse_qs(u.query).get("preview") == ["1"] else workflow.render
+                return self._send(200, page(cfg), HTML)
             if u.path in ("/dashboard", "/dashboard.json"):
                 as_json = u.path.endswith(".json")
                 if not (lan or trusted or (self._token_ok(None) if as_json else browser)):
@@ -837,12 +873,16 @@ def make_view_handler(cfg: dict, token: str):
             if path in ICON_PATHS:
                 return self._send(200, ICON.read_bytes(), "image/png")
             m = re.fullmatch(r"/t/(\d+)", path) if tasks else None
-            if path not in ("/", "/dashboard", "/workflow") and not m:
+            lv = LIVE_PATH.fullmatch(path) if tasks else None
+            if path not in ("/", "/dashboard", "/workflow") and not m and not lv:
                 return self._send(404, "not found", "text/plain")
             if not direct and not self._signed_in():
                 return self._send(200, dash.login(), HTML)
             if path == "/workflow":
-                return self._send(200, workflow.render(cfg, links=False), HTML)
+                page = workflow.preview if parse_qs(urlparse(self.path).query).get("preview") == ["1"] else workflow.render
+                return self._send(200, page(cfg, links=False), HTML)
+            if lv:  # a running task's step and session log, to read
+                return self._live(int(lv.group(1)), parse_qs(urlparse(self.path).query))
             conn = db.connect(cfg["paths"]["db"])
             try:
                 if m:  # one task, to read: nothing here can change or queue anything

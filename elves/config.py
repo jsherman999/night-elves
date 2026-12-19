@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULTS = {
-    "jobs": {"panzer_war": False, "panzer_repair": False},
+    "jobs": {"panzer_war": False, "panzer_repair": False, "panzer_publish": False},
     "paths": {"db": "~/.night-elves/queue.db", "results": "~/.night-elves/results",
               "work": "~/.night-elves/work",   # agent-tier tasks each get work/<id>/
               "attachments": "~/.night-elves/attachments"},  # a task's files: attachments/<id>/
@@ -76,7 +76,7 @@ def find_config(path: str | None = None) -> Path | None:
 def load(path: str | None = None) -> dict:
     p = find_config(path)
     cfg = _merge(DEFAULTS, tomllib.loads(p.read_text()) if p else {})
-    for key in ("panzer_war", "panzer_repair"):
+    for key in ("panzer_war", "panzer_repair", "panzer_publish"):
         if type(cfg["jobs"][key]) is not bool:
             raise ValueError(f"jobs.{key} must be true or false")
     if type(cfg["limits"]["local_on_login_failure"]) is not bool:

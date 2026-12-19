@@ -52,6 +52,7 @@ class Fig:
         self.ident, self.w, self.h, self.label = ident, w, h, label
         self.out: list[str] = []
         self.fits: list[tuple[str, float, float]] = []  # (line, its width, the room it has)
+        self.keys: list[str] = []  # the steps of a run that boxes stand for
 
     def _text(self, x, y, lines, room):
         n = len(lines)
@@ -62,20 +63,35 @@ class Fig:
             self.out.append(f'<text class="{cls}" x="{x}" y="{top + i * 15:.1f}" text-anchor="middle">'
                             f"{e(line)}</text>")
 
-    def box(self, x, y, w, h, lines, kind="step"):
+    def box(self, x, y, w, h, lines, kind="step", key=None):
+        """key: the step of a run this box stands for (live.NODES), so a running task's page
+        can light it."""
         fill, stroke = KINDS[kind]
         rx = h / 2 if kind == "end" else 9
         width = 2 if kind == "end" else 1.4
+        self._open(key)
         self.out.append(f'<rect x="{x - w / 2}" y="{y - h / 2}" width="{w}" height="{h}" rx="{rx}" '
                         f'style="fill:{fill};stroke:{stroke};stroke-width:{width}"/>')
         self._text(x, y, lines, w - 16)
+        self._close(key)
 
-    def ask(self, x, y, w, h, lines):
+    def ask(self, x, y, w, h, lines, key=None):
         """A decision: a diamond."""
         pts = f"{x},{y - h / 2} {x + w / 2},{y} {x},{y + h / 2} {x - w / 2},{y}"
+        self._open(key)
         self.out.append(f'<polygon points="{pts}" style="fill:var(--card);stroke:var(--ink);'
                         'stroke-width:1.4"/>')
         self._text(x, y, lines, w * 0.66)
+        self._close(key)
+
+    def _open(self, key):
+        if key:
+            self.keys.append(key)
+            self.out.append(f'<g data-stage="{e(key)}">')
+
+    def _close(self, key):
+        if key:
+            self.out.append("</g>")
 
     def line(self, pts, label="", at=None, anchor="start", arrow=True, dashed=False):
         d = "M" + " L".join(f"{x},{y}" for x, y in pts)
@@ -100,6 +116,7 @@ class Fig:
             return (f'<svg viewBox="0 0 {self.w} {self.h}" role="img" aria-label="{e(self.label)}">'
                     f"{marker}{body}</svg>")
         # A file on its own: the page's colours and type are written in, on a white ground.
+        body = re.sub(r'<g data-stage="[^"]*">|</g>', "", body)
         body = re.sub(r"var\((--[a-z-]+)\)", lambda m: LIGHT[m.group(1)], body)
         body = (body.replace('class="b"', 'font-weight="650"')
                 .replace('class="s"', 'font-size="11.5" opacity=".82"')
@@ -162,13 +179,15 @@ def routing(s: Setup) -> Fig:
     local = s.name("local") or "the local model"
     sizer = s.roles.get("classifier") or local
     f.box(450, 34, 320, 44, ["A task is queued", "from the CLI, the web page, a phone or SMS"], "end")
-    f.box(450, 116, 400, 48, ["A run picks it up", "nightly, or within a minute of a scheduled time"])
+    f.box(450, 116, 400, 48, ["A run picks it up", "nightly, or within a minute of a scheduled time"],
+          key="pickup")
     f.ask(450, 212, 220, 84, ["Which tier", "was chosen?"])
     if sizer == "off":
-        f.box(450, 326, 320, 52, ["Not sized up", "the classifier is off: auto means an answer"])
+        f.box(450, 326, 320, 52, ["Not sized up", "the classifier is off: auto means an answer"],
+              key="classify")
     else:
         f.box(450, 326, 320, 52, ["It is sized up, once", f"{sizer[:18]} sorts it: tools, web or answer"],
-              s.kind(sizer))
+              s.kind(sizer), key="classify")
     f.box(170, 430, 300, 50, ["Written-answer path", "figure 2"], "end")
     f.box(730, 430, 300, 50, ["Agent path", "figure 3"], "end")
     f.line([(450, 56), (450, 91)])
@@ -193,20 +212,22 @@ def answers(s: Setup) -> Fig:
     if claude:
         other = f"{sub[:18]} when the API allowance is gone" if api and sub else "no fallback is set up"
         f.box(700, 128, 300, 64, ["Claude answers, and can search the web" if api
-                                  else "Claude answers", s.tag(claude), other], s.kind(claude))
+                                  else "Claude answers", s.tag(claude), other], s.kind(claude),
+              key="frontier")
     else:
-        f.box(700, 128, 300, 64, ["It waits", "no Claude backend is set up"], "fail")
+        f.box(700, 128, 300, 64, ["It waits", "no Claude backend is set up"], "fail", key="frontier")
     f.ask(300, 250, 250, 90, ["Images or PDFs", "attached?"])
     if vision:
         exact = s.name("precision_vision")
         lines = ([f"Images and PDFs · {s.model(vision) or vision[:18]}",
                   f"Exact PDF fields · {s.model(exact) or exact[:18]}"]
                  if exact else ["A local vision model reads them", s.tag(vision)])
-        f.box(700, 250, 300, 52, lines, "local")
+        f.box(700, 250, 300, 52, lines, "local", key="vision")
     else:
         f.box(700, 250, 300, 52, ["Claude reads them", "no local vision model is set up"],
-              s.kind(claude) if claude else "fail")
-    f.box(300, 366, 300, 52, ["The local model answers", s.tag(local) if local else "none set up"], "local")
+              s.kind(claude) if claude else "fail", key="vision")
+    f.box(300, 366, 300, 52, ["The local model answers", s.tag(local) if local else "none set up"], "local",
+          key="local_answer")
     if stand_in:
         who = f"{second[:12]}, then {stand_in[:12]}, {spare[:12]}"
     elif second:
@@ -214,16 +235,17 @@ def answers(s: Setup) -> Fig:
     else:
         who = spare[:30]
     f.box(300, 456, 300, 52, ["A reviewer checks the answer", who],
-          s.kind(second) if second else "local")
+          s.kind(second) if second else "local", key="review")
     f.ask(300, 552, 200, 80, ["PASS?"])
-    f.box(700, 552, 240, 46, ["Done", "saved; in the morning digest"], "end")
+    f.box(700, 552, 240, 46, ["Done", "saved; in the morning digest"], "end", key="answer_done")
     f.ask(300, 668, 230, 86, ["Rejected", "twice?"])
     if claude:
-        f.box(700, 668, 300, 52, ["Claude takes the task over", s.tag(claude)], s.kind(claude))
+        f.box(700, 668, 300, 52, ["Claude takes the task over", s.tag(claude)], s.kind(claude),
+              key="escalate")
     else:
         f.box(700, 668, 300, 52, ["The local model tries once more", "there is no Claude to hand it to"],
-              "local")
-    f.box(700, 762, 240, 46, ["Failed", "after 3 failed attempts"], "fail")
+              "local", key="escalate")
+    f.box(700, 762, 240, 46, ["Failed", "after 3 failed attempts"], "fail", key="answer_failed")
     f.line([(300, 55), (300, 82)])
     f.line([(425, 128), (549, 128)], "yes", (433, 120))
     f.line([(300, 173), (300, 204)], "no", (308, 193))
@@ -257,9 +279,11 @@ def agents(s: Setup) -> Fig:
     f.box(450, 34, 320, 44, ["An agent task", "work that needs tools, in its own workspace"], "end")
     f.ask(450, 132, 260, 92, [f"Priority 1-{hard}, or", f"{after} failed attempt{'' if after == 1 else 's'}?"])
     if ca:
-        f.box(775, 132, 260, 64, ["Claude's agent works on it", s.tag(ca, 36), s.hours(ca)], s.kind(ca))
+        f.box(775, 132, 260, 64, ["Claude's agent works on it", s.tag(ca, 36), s.hours(ca)], s.kind(ca),
+              key="agent_claude")
     else:
-        f.box(775, 132, 260, 64, ["No Claude agent is set up", "the local agent keeps the task"], "fail")
+        f.box(775, 132, 260, 64, ["No Claude agent is set up", "the local agent keeps the task"], "fail",
+              key="agent_claude")
     if la:
         trial = s.name("local_agent_trial")
         small = s.name("small_agent_trial")
@@ -270,32 +294,35 @@ def agents(s: Setup) -> Fig:
         lines.append(f"{label} · {s.model(la) or la[:14]}")
         if not trial and not small:
             lines = ["The local agent works on it", s.tag(la), s.hours(la)]
-        f.box(450, 248, 280, 58, lines, s.kind(la))
+        f.box(450, 248, 280, 58, lines, s.kind(la), key="agent_local")
     else:
-        f.box(450, 248, 280, 58, ["No local agent is set up", "every agent task goes to Claude's agent"])
+        f.box(450, 248, 280, 58, ["No local agent is set up", "every agent task goes to Claude's agent"],
+              key="agent_local")
     f.ask(450, 368, 250, 90, ["How did the", "run end?"])
     if handoff:
         f.box(140, 368, 250, 76, ["It ran out of time", f"{handoff[:18]} leaves a handoff note;",
-                                  "the next run continues the session"], s.kind(handoff))
+                                  "the next run continues the session"], s.kind(handoff), key="handoff")
     else:
         f.box(140, 368, 250, 76, ["It ran out of time", "the next run continues the session",
-                                  "(no manager set to leave a note)"])
+                                  "(no manager set to leave a note)"], key="handoff")
     f.box(775, 368, 260, 76, ["It crashed, or the backend is down", "one attempt lost; it waits for the",
-                              "next run. 3 errors rest a backend"], "fail")
+                              "next run. 3 errors rest a backend"], "fail", key="crashed")
     f.ask(450, 484, 250, 86, ["Did it end with", "STATUS: DONE?"])
-    f.box(450, 588, 280, 52, ["night-elves runs its CHECK command", "in a sandbox with no network"])
+    f.box(450, 588, 280, 52, ["night-elves runs its CHECK command", "in a sandbox with no network"],
+          key="check")
     f.ask(450, 684, 220, 80, ["Did it exit 0?"])
     if review:
         f.box(450, 782, 280, 52, [f"{review[:18]} reads the workspace",
                                   f"{stand_in[:18]} if it can't" if stand_in not in ("", review)
-                                  else "the local agent's work only"], s.kind(review))
+                                  else "the local agent's work only"], s.kind(review), key="agent_review")
     else:
-        f.box(450, 782, 280, 52, ["No second reader", "roles.agent_review is not set"])
+        f.box(450, 782, 280, 52, ["No second reader", "roles.agent_review is not set"], key="agent_review")
     f.ask(450, 878, 220, 80, ["PASS?"])
-    f.box(450, 976, 330, 50, ["Done", "GitHub push requires an authorized target"], "end")
+    f.box(450, 976, 330, 50, ["Done", "GitHub push requires an authorized target"], "end",
+          key="agent_done")
     f.box(775, 684, 260, 76, ["A failed attempt", "the reason goes back to the agent,",
-                              "which carries on in its session"], "fail")
-    f.box(775, 976, 220, 50, ["Failed", f"after {most} failed attempts"], "fail")
+                              "which carries on in its session"], "fail", key="retry")
+    f.box(775, 976, 220, 50, ["Failed", f"after {most} failed attempts"], "fail", key="agent_failed")
     f.line([(450, 56), (450, 85)])
     f.line([(580, 132), (644, 132)], "yes", (586, 124))
     f.line([(450, 178), (450, 218)], "no", (458, 204))
@@ -381,6 +408,7 @@ def render(cfg: dict, links: bool = True) -> str:
     s = Setup(cfg)
     body = ["<div class=wf>",
             "<h1>How a task is worked</h1>",
+            '<p><a href="/workflow?preview=1">Preview a running task and its log →</a></p>',
             "<p class=lead>What night-elves decides at each step, which model does the work, and "
             "what happens when a step fails. The boxes name the backends this Mac is set up to "
             "use right now.</p>",
@@ -408,6 +436,231 @@ def render(cfg: dict, links: bool = True) -> str:
                 "listed.</p>")
     body.append(f"</div><style>{CSS}</style>")
     return pages.page("Workflow", "".join(body), section="Workflow", readonly=not links)
+
+TITLES = {"wf1": "From the queue to a path", "wf2": "Written answers", "wf3": "Agent tasks",
+          "wf4": "Panzer War"}
+
+def game_figure(cfg, task):
+    from .live import GAME
+    keys = ["game_soak"]
+    if task["tier"] != "job":
+        keys += ["game_code", "game_check", "game_review"]
+        if cfg["jobs"]["panzer_publish"]:
+            keys += ["game_push", "game_live"]
+    keys.append("game_failed" if task["status"] == "failed" else "game_done")
+    f = Fig("wf4", 314, 63*len(keys), "Panzer War checks and repairs")
+    for i, key in enumerate(keys):
+        y = 31 + 63*i
+        if i:
+            f.line([(157, y-44), (157, y-20)])
+        f.box(157, y, 248, 38, [GAME[key]], "step", key=key)
+    return f
+
+# A running task's figure: every box but the one it is at, and every line, muted to grey;
+# that box outlined in a glowing neon, and a button that opens the session log.
+LIVE_CSS = """
+.wf.live .fig{padding:10px;background:var(--card)}
+.wf.live svg{min-width:640px;max-width:900px}
+.wf.live svg>path,.wf.live svg>text,.wf.live svg>polygon,.wf.live svg>rect,.wf.live svg>g:not(.on){
+opacity:.32;filter:grayscale(1);transition:opacity .4s}
+.wf.live svg g.on{cursor:pointer;outline:none;--neon:#00e8ff}
+.wf.live svg g.on.done{--neon:#39ff88}.wf.live svg g.on.failed{--neon:#ff3db4}
+.wf.live svg g.on rect,.wf.live svg g.on polygon{stroke:var(--neon)!important;stroke-width:3!important;
+fill:color-mix(in srgb,var(--neon) 10%,var(--card))!important;
+filter:drop-shadow(0 0 2px var(--neon)) drop-shadow(0 0 7px var(--neon)) drop-shadow(0 0 16px var(--neon))}
+.wf.live svg g.on.running rect,.wf.live svg g.on.running polygon{animation:neon 1.4s ease-in-out infinite alternate}
+.wf.live svg g.on:hover rect,.wf.live svg g.on:focus-visible rect,
+.wf.live svg g.on:hover polygon,.wf.live svg g.on:focus-visible polygon{stroke-width:4.5!important}
+@keyframes neon{from{filter:drop-shadow(0 0 1px var(--neon)) drop-shadow(0 0 4px var(--neon))}
+to{filter:drop-shadow(0 0 3px var(--neon)) drop-shadow(0 0 10px var(--neon)) drop-shadow(0 0 22px var(--neon))}}
+@media (prefers-reduced-motion:reduce){.wf.live svg g.on.running rect,.wf.live svg g.on.running polygon{animation:none}}
+.wf.live .now{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:0 0 10px}
+.wf.live .now b{font-weight:650}.wf.live .now small{color:var(--mute)}
+.wf.live .now a.open-log{padding:3px 12px;border:1px solid var(--edge);border-radius:999px;font-size:.88em}
+.wf.live .dot{width:10px;height:10px;border-radius:50%;background:#00e8ff;box-shadow:0 0 6px #00e8ff,0 0 12px #00e8ff}
+.wf.live .dot.done{background:#39ff88;box-shadow:0 0 6px #39ff88}.wf.live .dot.failed{background:#ff3db4;box-shadow:0 0 6px #ff3db4}
+dialog.session{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:0;
+width:min(1100px,96vw);height:min(88vh,1000px);flex-direction:column}
+dialog.session[open]{display:flex}dialog.session::backdrop{background:rgba(0,0,0,.55)}
+dialog.session header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line)}
+dialog.session header h3{flex:1;margin:0;font-size:1.05em}
+dialog.session header a{padding:3px 12px;border:1px solid var(--edge);border-radius:999px;font-size:.88em}
+dialog.session label{display:flex;align-items:center;gap:6px;font-size:.85em;color:var(--mute);white-space:nowrap}
+dialog.session label input{width:auto;margin:0}
+dialog.session pre{flex:1;margin:0;overflow:auto;padding:12px 16px;background:var(--field);
+font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;border-radius:0 0 12px 12px}
+dialog.session .state{font-size:.85em;color:var(--mute)}
+@media(max-width:650px){
+  .wf.live .fig{max-height:55vh;overflow:auto;overscroll-behavior:contain}
+  .wf.live svg{min-width:810px}
+  dialog.session header{flex-wrap:wrap;gap:8px}
+  dialog.session header h3{min-width:55%}
+  dialog.session .state{order:4;width:100%}
+}
+.wf.live[data-figure=wf4] svg{min-width:0;max-width:350px}
+"""
+
+def preview(cfg, links=True):
+    """An in-browser demonstration, with no real task or server-side log."""
+    card = live_figure(cfg, {"id": 0, "status": "running"},
+                       {"node": "agent_local", "figure": "wf3", "running": True,
+                        "label": "The local agent is working"})
+    body = ('<h1>Live workflow preview</h1>'
+            '<p class=hint>Example agent task · No job is running in this preview. '
+            'Select the glowing step to see the sample log.</p>'
+            '<p><button class="quiet mini" id=preview-toggle>Pause preview</button> '
+            '<a href="/workflow">All workflows</a></p>' + card)
+    return pages.page("Live workflow preview", body, section="Workflow", readonly=not links)
+
+def live_figure(cfg: dict, t, where: dict | None = None) -> str:
+    """The figure that holds the step a task is at, that box lit (see live.stage), as a
+    card for the task's page. "" for a task no run has picked up."""
+    from . import live
+    where = where if where is not None else live.stage(t)
+    if not where:
+        return ""
+    fig = (game_figure(cfg, t) if where["figure"] == "wf4" else
+           next((f for f, _, _ in figures(cfg) if f.ident == where["figure"]), None))
+    if fig is None or where["node"] not in fig.keys:
+        return ""
+    state = "running" if where["running"] else ("done" if t["status"] == "done" else "failed")
+    tip = ("Open the session log" if where["running"] else "Open the session log of the last run")
+    svg = fig.svg().replace(
+        f'<g data-stage="{where["node"]}">',
+        f'<g data-stage="{where["node"]}" class="on {state}" tabindex="0" role="button" '
+        f'aria-haspopup="dialog" aria-label="{e(where["label"])}. {tip}">'
+        f'<title>{e(where["label"])}: {tip.lower()}</title>', 1)
+    since = ""
+    if where.get("since"):
+        since = f" · since {e(where['since'][11:16])}"
+    who = f" · {e(where['backend'])}" if where.get("backend") else ""
+    head = ("Where it is now" if where["running"] else "Where it ended")
+    title = f"Task #{int(t['id'])}" if t["id"] else "Preview"
+    return (f"<section class='card wf live' id=live data-task={int(t['id'])} data-node={e(where['node'])} "
+            f"data-figure={e(where['figure'])} data-running={'1' if where['running'] else '0'}>"
+            f"<h2>{head} · {e(TITLES[where['figure']])}</h2>"
+            f"<div class=now><i class='dot {state}'></i><b id=live-label>{e(where['label'])}</b>"
+            f"<small id=live-meta>{who}{since}</small>"
+            f"<a href=#session-log class=open-log id=live-open role=button>Open the session log</a></div>"
+            f"<div class=fig tabindex=-1>{svg}</div>"
+            "<p class=hint>Select the glowing step to follow the session log.</p>"
+            f"<dialog class=session id=live-log aria-labelledby=live-title><header>"
+            f"<h3 id=live-title>{title} · session log</h3>"
+            "<span class=state id=live-state></span>"
+            "<label><input type=checkbox id=live-follow checked> Follow</label>"
+            "<a href=#live id=live-close role=button>Close</a></header>"
+            "<pre id=live-text tabindex=0 aria-live=off></pre></dialog>"
+            f"<style>{CSS}{LIVE_CSS}</style><script>{LIVE_JS}</script></section>")
+
+# Polls /t/<id>/live: the step (to move the light) and what the session log has added.
+LIVE_JS = r"""
+(() => {
+  const card = document.getElementById('live');
+  if (!card) return;
+  const id = card.dataset.task, dlg = document.getElementById('live-log');
+  const pre = document.getElementById('live-text'), follow = document.getElementById('live-follow');
+  const state = document.getElementById('live-state');
+  let offset = -1, timer = null, running = card.dataset.running === '1';
+  const lit = () => card.querySelector('g.on');
+  function center() {
+    const box = card.querySelector('.fig'), node = lit();
+    if (!node || !box) return;
+    const b = box.getBoundingClientRect(), n = node.getBoundingClientRect();
+    box.scrollLeft += n.left + n.width / 2 - b.left - b.width / 2;
+    box.scrollTop += n.top + n.height / 2 - b.top - b.height / 2;
+  }
+  requestAnimationFrame(center);
+  const demo = document.getElementById('preview-toggle');
+  if (demo) {
+    const steps = [
+      ['agent_local','The local agent is working','Reproduced an overrun with six units on one hex.'],
+      ['check','Running tests','Regression passed. Replaying the 100 bot games.'],
+      ['agent_review','Independent review','Checking the changes and replay results.'],
+      ['agent_done','Checks complete','Review passed. The example task is complete.']
+    ];
+    let index = 0, paused = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const label = () => { demo.textContent = paused ? 'Resume preview' : 'Pause preview'; };
+    function step() {
+      const [node, title, message] = steps[index];
+      if (!index) pre.textContent = '';
+      pre.textContent += '[' + (index+1) + '/4] ' + title + '\n' + message + '\n\n';
+      move({node, label:title, figure:'wf3', running:index<3, status:'done'});
+      state.textContent = 'Sample log';
+      index = (index + 1) % steps.length;
+    }
+    demo.onclick = () => { paused = !paused; label(); if (!paused) step(); };
+    label(); step();
+    setInterval(() => { if (!paused && !document.hidden) step(); }, 4500);
+  }
+  async function poll() {
+    timer = null;
+    try {
+      const r = await fetch(`/t/${id}/live?from=${offset}`, {headers:{Accept:'application/json'}});
+      if (!r.ok) throw Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      if (d.skipped && offset < 0) pre.textContent = '[earlier lines are in the file on the Studio]\n';
+      if (d.text) {
+        const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+        pre.append(document.createTextNode(d.text));
+        if (follow.checked || atEnd) pre.scrollTop = pre.scrollHeight;
+      }
+      if (offset < 0 && !d.text && !d.stage?.running) pre.textContent = 'No session log was recorded for this run.';
+      offset = d.next;
+      running = !!(d.stage && d.stage.running);
+      state.textContent = d.status + (running ? ' · updating' : '');
+      if (d.stage) move(d.stage);
+    } catch (err) {
+      state.textContent = 'Could not load the log: ' + err.message;
+    }
+    if (!running && !dlg.open && !card.closest('.task[data-refresh]') && card.dataset.running === '1') {
+      location.reload();
+      return;
+    }
+    if (running || dlg.open) timer = setTimeout(poll, dlg.open ? 2000 : 5000);
+  }
+  function move(s) {
+    if (s.figure !== card.dataset.figure) {  // another figure: draw the page again
+      if (!dlg.open) location.reload();
+      return;
+    }
+    document.getElementById('live-label').textContent = s.label;
+    document.getElementById('live-meta').textContent =
+      [s.backend, s.since && 'since ' + s.since.slice(11,16)].filter(Boolean).join(' · ');
+    card.querySelector('.dot').className = 'dot ' + (s.running ? 'running' : s.status);
+    if (s.node === card.dataset.node) return;
+    const old = lit(), next = card.querySelector(`g[data-stage="${s.node}"]`);
+    if (!next) return;
+    for (const a of ['class', 'tabindex', 'role', 'aria-haspopup', 'aria-label']) {
+      next.setAttribute(a, a === 'class' ? old.getAttribute(a).replace(/\b(running|done|failed)\b/,
+        s.running ? 'running' : (s.status === 'done' ? 'done' : 'failed')) : old.getAttribute(a));
+      old.removeAttribute(a);
+    }
+    next.setAttribute('aria-label', s.label + '. Open the session log');
+    const title = old.querySelector('title');
+    if (title) { title.textContent = s.label + ': open the session log'; next.prepend(title); }
+    card.dataset.node = s.node;
+    center();
+  }
+  function open() {
+    if (!dlg.open) dlg.showModal();
+    pre.focus();
+    if (!demo) { clearTimeout(timer); poll(); }
+  }
+  card.addEventListener('click', ev => {
+    if (ev.target.closest('#live-close')) { ev.preventDefault(); dlg.close(); return; }
+    if (ev.target.closest('g.on') || ev.target.closest('#live-open')) { ev.preventDefault(); open(); }
+  });
+  card.addEventListener('keydown', ev => {
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.closest && ev.target.closest('g.on')) {
+      ev.preventDefault(); open();
+    }
+  });
+  dlg.addEventListener('click', ev => { if (ev.target === dlg) dlg.close() });
+  dlg.addEventListener('close', () => { if (!demo && running && !timer) timer = setTimeout(poll, 5000) });
+  if (!demo && running) timer = setTimeout(poll, 5000);
+  if (location.hash === '#session-log') open();
+})();
+"""
 
 def dash_roles() -> dict:
     from .dash import ROLE_TEXT  # dash imports pages too; this keeps the import order simple

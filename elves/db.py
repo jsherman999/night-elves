@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   archived INTEGER NOT NULL DEFAULT 0,       -- 1 = off the recent list; the result is kept
   budget_from TEXT,                          -- UTC; spend before this (earlier runs of the task)
                                              -- doesn't count towards its per-task ceiling
-  timeouts INTEGER NOT NULL DEFAULT 0        -- agent runs stopped at the time limit, then continued
+  timeouts INTEGER NOT NULL DEFAULT 0,       -- agent runs stopped at the time limit, then continued
+  stage TEXT                                 -- JSON: the workflow step a run has it at (live.py)
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status, priority, id);
 CREATE TABLE IF NOT EXISTS soak_repairs (
@@ -48,6 +49,16 @@ CREATE TABLE IF NOT EXISTS soak_repairs (
   day TEXT NOT NULL,
   cases TEXT NOT NULL,
   UNIQUE (revision, signature)
+);
+CREATE TABLE IF NOT EXISTS panzer_releases (
+  task_id INTEGER PRIMARY KEY REFERENCES soak_repairs(task_id),
+  oid TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  reviewer TEXT NOT NULL,
+  games TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  note TEXT
 );
 CREATE TABLE IF NOT EXISTS spend (
   ts TEXT NOT NULL,
@@ -86,7 +97,8 @@ def connect(path: str) -> sqlite3.Connection:
                       ("needs", "TEXT"), ("secs", "REAL"),
                       ("override_hours", "INTEGER NOT NULL DEFAULT 0"),
                       ("archived", "INTEGER NOT NULL DEFAULT 0"), ("budget_from", "TEXT"),
-                      ("timeouts", "INTEGER NOT NULL DEFAULT 0")):  # agent time limits
+                      ("timeouts", "INTEGER NOT NULL DEFAULT 0"),  # agent time limits
+                      ("stage", "TEXT")):  # 0.9: the step a run is at
         if col not in cols:
             conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {kind}")
     scols = {r[1] for r in conn.execute("PRAGMA table_info(spend)")}
@@ -180,7 +192,7 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         raise ValueError("Scheduled jobs can only be cancelled or archived.")
     if t["source"] == REPAIR and (fields.get("push_target") or
             {"prompt", "criteria", "tier"} & fields.keys()):
-        raise ValueError("Soak repairs have fixed instructions and stay local for review.")
+        raise ValueError("Soak repairs have fixed instructions and a host-controlled publication policy.")
     _check(fields.get("prompt"), fields.get("priority"), fields.get("tier"),
            json.loads(t["files"] or "[]"), vision)
     if "prompt" in fields:
@@ -335,7 +347,9 @@ def requeue_stale(conn) -> int:
     conn.execute("UPDATE tasks SET status='failed', publish_state='failed', updated_at=?, "
                  "last_error='Publishing was interrupted. Retry the reviewed commit to verify GitHub.' "
                  "WHERE publish_state='sending'", (iso(),))
-    cur = conn.execute("UPDATE tasks SET status='queued', updated_at=? "
+    conn.execute("UPDATE tasks SET stage=NULL WHERE stage IS NOT NULL AND status NOT IN "
+                 "('planning','running','review')")
+    cur = conn.execute("UPDATE tasks SET status='queued', updated_at=?, stage=NULL "
                        "WHERE status IN ('planning','running','review')", (iso(),))
     conn.commit()
     return cur.rowcount

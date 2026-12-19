@@ -191,9 +191,28 @@ class RepairTests(unittest.TestCase):
     @patch("elves.repairs.check", return_value=(True, "100/100 passed", ""))
     def test_reviewer_can_reject_a_passing_patch(self, check, prepare):
         self.queue()
+        self.cfg["jobs"]["panzer_publish"] = True
         self.reader.run.return_value = backends.Result("FAIL\nHardcoded seed")
-        self.assertEqual(self.night.process(db.get(self.conn, 3)), "retried")
+        with patch("elves.releases.start") as publish:
+            self.assertEqual(self.night.process(db.get(self.conn, 3)), "retried")
+            publish.assert_not_called()
         self.assertIn("Hardcoded seed", db.get(self.conn, 3)["feedback"])
+
+    @patch("elves.repairs.prepare")
+    @patch("elves.repairs.check")
+    @patch("elves.releases.start", return_value="retried")
+    def test_release_requires_checks_then_independent_pass(self, publish, check, prepare):
+        self.queue()
+        self.cfg["jobs"]["panzer_publish"] = True
+        check.return_value = (False, "bad result", "retry the patch")
+        self.assertEqual(self.night.process(db.get(self.conn, 3)), "retried")
+        publish.assert_not_called()
+        self.reader.run.assert_not_called()
+        check.return_value = (True, "100/100", "")
+        self.assertEqual(self.night.process(db.get(self.conn, 3)), "retried")
+        self.assertIn("automatic publication", self.reader.run.call_args.args[0])
+        self.assertEqual(publish.call_args.args[5:7], ("writer", "reader"))
+        self.assertIs(publish.call_args.args[4], check.call_args.kwargs["verified"])
 
     def test_bad_configuration_is_rejected(self):
         path = self.root / "config.toml"

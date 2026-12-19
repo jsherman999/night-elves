@@ -318,14 +318,48 @@ dependencies as part of the host checks.
    pass the failing seeds, lint, type checking, the complete test suite, a web
    build and the original 100-game soak. Failures go back to the agent with
    details. An unrelated failure in that batch also blocks acceptance.
-4. A different reviewer must approve the tested patch. **Done** means the local
-   patch is available for human review. Open the repair task and choose
-   **Download tested patch**. Check it against the commit shown in the report
-   with `git apply --check panzer-repair.patch`. Repairs have no GitHub write
-   authorization. Publication is a separate decision.
+4. A different workspace-capable reviewer must return a clear PASS. With
+   publication disabled, **Done** means a local patch is available. Choose
+   **Download tested patch** and check it against the reported revision with
+   `git apply --check panzer-repair.patch`.
 
-Set `panzer_repair = false` to stop creating or running repair tasks while
-continuing the regular soak.
+#### Automatic publication and live checks
+
+The Studio can publish independently reviewed fixes for the Panzer War soak.
+It needs the GitHub App installed on `jsherman999/panzer-war`, the Pages
+workflow that emits `build.json`, Google Chrome in Applications and a private
+Playwright install. From the Night Elves checkout, install the locked browser
+tools alongside the queue database.
+
+```sh
+browser="$HOME/.night-elves/panzer-browser"
+mkdir -p "$browser"
+cp e2e/package.json e2e/package-lock.json "$browser/"
+(cd "$browser" && npm ci --ignore-scripts --no-audit --no-fund)
+```
+
+Set `panzer_publish = true` under `[jobs]` alongside the two enabled settings.
+The default is off. Only a repair linked to a failed soak is eligible. The
+agent has no push target. After the checks and independent PASS, the host
+fetches main using an App token restricted to repository contents. It applies
+the reviewed patch privately and requires the resulting tree to match the
+tested files byte for byte. If main moved, the release stops. A fresh soak of
+the new revision can queue another repair. All pushes are fast-forward only.
+
+The worker records the exact commit before pushing. It checks the remote
+branch, waits two minutes and then checks Pages in Chrome at phone and desktop
+sizes. The deployment revision and loaded asset hashes must match the receipt.
+The first and last failing seeds play to completion (the same seed twice for
+a single failure). Both games must match their local winners, stay within the
+stacking limit and produce no JavaScript errors. Only then is the repair
+**Done**. The task report records the commit, live link and outcomes.
+
+The worker retries temporary push or live check failures up to five attempts
+per step. A restart resumes from the saved commit. A live failure leaves the
+push in place and marks the repair **Failed**. Requeue it to repeat the live
+check without a new coding turn or push. Turning off `panzer_publish` pauses
+pending releases and returns new repairs to local patch mode. Set
+`panzer_repair = false` to stop repairs while continuing the regular soak.
 
 ### Web intake
 
@@ -568,6 +602,26 @@ on the subscription (`roles.frontier_sub`), and failing that the API while
 tonight's allowance lasts. Because you asked for it, a command backend's hours
 and nightly run count don't hold a guide back, but the call is in the ledger
 (kind `guide`), so it counts towards that backend's runs for the day.
+
+### Watching a run
+
+Open a running task from the queue. **Where it is now** shows the current
+step, backend and start time. The highlight follows the task through its
+workflow. Tap the glowing step or select **Open the session log**. Keyboard
+users can focus the step and press Enter or Space. The log updates every two
+seconds while open. Clear **Follow** to read earlier lines. Finished tasks
+show **Where it ended**. Panzer War repairs include the independent review,
+publication and live checks when enabled.
+
+Choose **Workflow → Preview a running task and its log** to try this while
+the queue is idle. The example runs entirely in the browser and uses no
+models. Pause and resume it at any step.
+
+The authenticated task page reads `/t/<id>/live?from=<byte>`. The log in
+`work/<id>.session.log` includes step changes, model replies, tool commands
+and selected output. It can contain private task data. Treat it like a task
+result. The oldest half is discarded once it exceeds 4 MB. Earlier tasks
+have no retroactive log. The queue adds its stage column on first use.
 
 ### Using an earlier task's result
 
@@ -1466,4 +1520,14 @@ measure how much traffic each device sends; that needs your router's stats.
 
 ```sh
 python -m unittest discover -s tests
+```
+
+The browser test starts a throwaway queue on loopback and checks a running
+task, the moving highlight, the session log and the phone preview. Set
+`PYTHON` to your interpreter if needed. Omit `CHROME` to use Playwright's
+installed Chromium.
+
+```sh
+(cd e2e && npm ci --ignore-scripts)
+CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" node e2e/live.test.mjs
 ```

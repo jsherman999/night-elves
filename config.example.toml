@@ -10,6 +10,7 @@ attachments = "~/.night-elves/attachments"  # files sent with a task, one folder
 [jobs]
 panzer_war = false  # 100 local bot games at 01:00 every night (macOS, Node 26)
 panzer_repair = false  # queue local patches for reproducible bugs (see README for test tools)
+panzer_publish = false  # opt in to reviewed repairs on jsherman999/panzer-war@main and verify Pages
 
 [budget]
 monthly_credit_usd = 100.0   # Claude Max 5x API credit; expires at the end of each cycle

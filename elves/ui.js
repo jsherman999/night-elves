@@ -115,6 +115,7 @@
     const extra = one('#extra');
     const refresh = () => {
       if (document.hidden || dirty || (extra && extra.value !== extra.defaultValue) ||
+          document.querySelector('dialog[open]') ||
           document.activeElement.matches('input,textarea,select,button') ||
           getSelection()?.toString() || (scrollY > 60 && live.dataset.refresh !== '6')) {
         setTimeout(refresh, 6000);
