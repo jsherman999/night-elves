@@ -85,6 +85,18 @@ class AppTest(Base):
         self.oid = self.git(self.repo, "rev-parse", "HEAD")
         return tid
 
+    def test_personal_git_ignores_cannot_hide_untracked_files(self):
+        self.clone()
+        ignore = self.work / "personal-ignore"
+        ignore.write_text("untracked.txt\n")
+        config = self.work / "global.gitconfig"
+        config.write_text(f"[core]\n    excludesFile = {ignore}\n")
+        env = dict(self.env, GIT_CONFIG_GLOBAL=str(config))
+        self.assertEqual(publish.candidate(self.cfg, self.work, TARGET, DONE, env), ("demo", self.oid))
+        (self.repo / "untracked.txt").write_text("uncommitted work")
+        with self.assertRaises(publish.PublishError):
+            publish.candidate(self.cfg, self.work, TARGET, DONE, env)
+
     def test_block_dirty_wrong_branch_changed_oid_and_failed_review(self):
         tid = self.clone()
         def candidate(target=TARGET):

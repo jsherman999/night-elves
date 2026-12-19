@@ -51,10 +51,14 @@ def _inspect(cfg, root, folder, env):
     if config is None or config.is_symlink() or not config.is_file():
         return None
     # Only sandboxed Git may read the agent's repository, hooks or configuration.
+    # Git's personal ignore file lives under ~/.config, which the sandbox denies.
+    # Its warning would pollute the status output, and user rules could hide files.
+    env = dict(env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     cmd = ("cd " + shlex.quote(str(repo)) + " && "
            "git config --local --no-includes --get-all remote.origin.url && "
            "git symbolic-ref --short HEAD && git rev-parse --verify HEAD && "
-           "git -c core.fsmonitor=false status --porcelain --untracked-files=normal")
+           "git -c core.fsmonitor=false -c core.excludesFile=/dev/null "
+           "-c core.attributesFile=/dev/null status --porcelain --untracked-files=normal")
     code, out = verify.run_check(cmd, root, env, 60, verify.secrets(cfg))
     lines = out.strip().splitlines()
     if code or len(lines) != 3 or not OID.fullmatch(lines[2]):
