@@ -255,6 +255,7 @@ routed. The interface follows the device's light or dark appearance.
 Select a task number to read its result, edit the prompt or settings, run it
 now, cancel it or put it back in the queue. Results are shown formatted from their
 Markdown (headings, lists, tables, code, links), with a link to the plain text.
+Open [Artifacts](#find-and-download-artifacts) for previews, downloads and code changes.
 The renderer is in `elves/md.py`: it escapes all source text, shows raw HTML as
 text, and only links http(s), mailto and same-site paths. The sign-in is a cookie derived from
 the token (HttpOnly, SameSite=Strict, Secure over HTTPS), so changing
@@ -371,6 +372,41 @@ viewers can see prompt excerpts, logs and results. Set `view_tasks = false`
 to hide individual task pages from those viewers. Remove `view_lan_subnet`
 to require a view token everywhere, or set `view_port = 0` to turn off the
 listener. Restart after each change.
+
+### Find and download artifacts
+
+Open **Queue → task number → Artifacts** on the main site or the full-control
+LAN dashboard. The section appears above the result when an agent has saved
+files. **Attachments** holds the original inputs. Use **Run report** under
+the result to download the saved Markdown response, checks and reviewer notes.
+
+- Select **Preview** to read Markdown, inspect CSV or TSV tables, or view
+  text and code. Images open directly. Use the download arrow to save the
+  original bytes. HTML and scripts are displayed as escaped text.
+- For more than five files, select **View all files** to search by name or
+  folder. Bookmark `/t/<id>/artifacts` to go straight to the file list.
+- **Download ZIP** packages the visible workspace files with their paths and
+  executable permissions. This includes source files that did not change.
+  Retries share a workspace, so files reflect the latest state. Wait for the
+  run to finish for a stable copy.
+- **View diff** opens the committed Git changes. Expand individual files or
+  select **Expand all**, then use **Download patch** to save the changes.
+  Consecutive Night Elves commits for the same task are compared against the
+  source before its first attempt. If the task created the repository, the
+  comparison begins with an empty tree. Other histories show the last commit
+  against its parent. Workspaces without Git still support previews and ZIPs.
+
+Read-only viewers cannot access these downloads. The file browser omits
+`input/`, dependency and cache folders, links, most dotfiles and common key
+or credential filenames. Keep secrets out of workspaces. The filters cannot
+identify sensitive content inside an ordinary file.
+
+The browser lists up to 5,000 files and scans up to 25,000 entries. A partial
+listing or more than 2 GiB of files disables ZIP export. Text previews show
+the first 256 KiB, tables up to 200 data rows and 50 columns, and images up
+to 32 MiB. Diffs are limited to 2 MiB and 100 task commits. Larger files can
+still be downloaded individually. The originals live in
+`~/.night-elves/work/<id>/` on the worker.
 
 ### A task's page, resubmitting, and Guide / fix
 

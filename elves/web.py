@@ -1,13 +1,13 @@
 """Web and SMS intake, plus phone pages to see and change the queue."""
 from __future__ import annotations
-import email.parser, email.policy, hashlib, hmac, html, io, json, os, re, shutil, time
+import email.parser, email.policy, hashlib, hmac, html, io, json, os, re, shutil, subprocess, time
 from datetime import datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 import ipaddress, socket, threading
-from . import attachments, dash, db, guide, pages, policy, when, workflow
+from . import artifacts, attachments, dash, db, guide, pages, policy, when, workflow
 
 MAX_BODY = 64 * 1024
 MAX_FIELD = 1024 * 1024  # a non-file field of a multipart upload (the prompt)
@@ -67,6 +67,7 @@ def queue(cfg: dict, conn, text: str, staged, refs, **kw) -> tuple[int, int]:
 COOKIE = "elves"
 TASK_PATH = re.compile(r"^/(t|tasks)/(\d+)$")
 FILE_PATH = re.compile(r"^/(t|tasks)/(\d+)/f/(\d+)$")
+ARTIFACT_PATH = re.compile(r"^/t/([0-9]{1,18})/artifacts(?:/(.*))?$")
 WORK_PATH = re.compile(r"^/t/(\d+)/w/(.+)$")  # an image an agent saved in its workspace
 
 def read_multipart(rfile, length: int, boundary: str, new_file, parts: list | None = None) -> dict:
@@ -357,23 +358,86 @@ def make_handler(cfg: dict, token: str | None):
         def _result(self, t) -> str | None:
             return result_text(cfg, t)
 
-        def _work_image(self, tid: int, rel: str):
-            p = attachments.work_image(cfg, tid, unquote(rel))
-            if p is None:
-                return self._send(404, {"error": "no such file"})
-            ext = p.suffix.lstrip(".").lower()
-            self._send(200, p.read_bytes(), attachments.TYPES.get(ext, "image/jpeg"),
-                       [("Cache-Control", "private, max-age=60"),
-                        ("X-Content-Type-Options", "nosniff")])
+        def _download(self, stream, size, name, ctype="application/octet-stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            fallback = re.sub(r"[^a-zA-Z0-9._ -]", "_", name)
+            self.send_header("Content-Disposition",
+                             f"""attachment; filename="{fallback}"; filename*=UTF-8''{quote(name)}""")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "private, no-store")
+            self.end_headers()
+            while size:
+                chunk = stream.read(min(size, CHUNK))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                size -= len(chunk)
+
+        def _artifact(self, tid, route, query):
+            conn = db.connect(cfg["paths"]["db"])
+            try:
+                t = db.get(conn, tid)
+            finally:
+                conn.close()
+            if t is None:
+                return self._send(404, {"error": "no such task"})
+            root = Path(cfg["paths"]["work"]).expanduser() / str(tid)
+            try:
+                if route == "report.md" and t["result_path"]:
+                    name = f"{tid}.md"
+                    if Path(t["result_path"]).resolve() == results / name:
+                        with artifacts.open_file(results, name) as (src, info):
+                            return self._download(src, info.st_size, f"task-{tid}.md")
+                if t["tier"] != "agent":
+                    raise FileNotFoundError
+                if not route:
+                    return self._send(200, pages.artifact_index(tid, artifacts.catalog(root), query), HTML)
+                if route == "workspace.zip":
+                    with artifacts.archive(root, artifacts.catalog(root)) as (src, size):
+                        return self._download(src, size, f"task-{tid}-workspace.zip", "application/zip")
+                if route in ("diff", "changes.patch"):
+                    base, head, patch = artifacts.changes(root, tid)
+                    if route == "changes.patch":
+                        return self._download(io.BytesIO(patch), len(patch), f"task-{tid}.patch")
+                    return self._send(200, pages.diff_page(tid, base, head, patch), HTML)
+                action, _, name = route.partition("/")
+                if action not in ("file", "preview", "image"):
+                    raise FileNotFoundError
+                name = unquote(name, errors="strict")
+                with artifacts.open_file(root, name) as (src, info):
+                    f = artifacts.File(name, info.st_size)
+                    if action == "file":
+                        return self._download(src, f.size, Path(name).name)
+                    if action == "image" and f.suffix in artifacts.IMAGES:
+                        if f.size > artifacts.MAX_IMAGE:
+                            raise artifacts.LimitError("Image too large for a preview.")
+                        return self._send(200, src.read(f.size), artifacts.IMAGES[f.suffix],
+                                          [("X-Content-Type-Options", "nosniff")])
+                    if action == "preview" and f.suffix in artifacts.TEXT:
+                        data = src.read(artifacts.MAX_PREVIEW)
+                        return self._send(200, pages.preview(tid, f, data), HTML)
+            except artifacts.LimitError as exc:
+                return self._send(413, pages.export_notice(tid, str(exc)), HTML)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                pass
+            return self._send(404, pages.export_notice(tid, "This artifact is unavailable."), HTML)
 
         def do_GET(self, *, lan=False):
             browser = lan or self._cookie_ok()
             u = urlparse(self.path)
             msg = parse_qs(u.query).get("m", [None])[0]
+            if a := ARTIFACT_PATH.fullmatch(u.path):
+                if not browser:
+                    return self._redirect("/")
+                return self._artifact(int(a.group(1)), a.group(2) or "", parse_qs(u.query))
             if w := WORK_PATH.match(u.path):
                 if not browser:
                     return self._redirect("/")
-                return self._work_image(int(w.group(1)), w.group(2))
+                return self._artifact(int(w.group(1)), "image/" + w.group(2), {})
             m = TASK_PATH.match(u.path) or FILE_PATH.match(u.path)
             if u.path in ICON_PATHS:  # no sign-in: iOS fetches it when adding to the Home Screen
                 return self._send(200, ICON.read_bytes(), "image/png",
@@ -432,10 +496,14 @@ def make_handler(cfg: dict, token: str | None):
                 if m.group(1) == "tasks":
                     return self._send(200, {**task_json(t), "result": self._result(t), "usage": use})
                 raw = parse_qs(u.query).get("raw", [""])[0] == "1"
-                shots = attachments.work_images(cfg, t["id"]) if t["tier"] == "agent" else []
+                listing = None
+                if t["tier"] == "agent":
+                    listing = artifacts.catalog(Path(cfg["paths"]["work"]).expanduser() / str(t["id"]))
+                shots = ([f.name for f in listing.files if f.suffix in artifacts.IMAGES
+                          and f.size <= artifacts.MAX_IMAGE][:24] if listing else [])
                 return self._send(200, pages.task(
                     t, self._result(t), msg, raw, shots, use, task_detail(cfg, conn, t),
-                    guide.read(cfg, t["id"])), HTML)
+                    guide.read(cfg, t["id"]), listing=listing), HTML)
             finally:
                 conn.close()
 

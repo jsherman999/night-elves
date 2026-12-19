@@ -1,17 +1,22 @@
 """HTML for the phone pages: sign-in, the queue, and one task. Everything shown is escaped here."""
 from __future__ import annotations
-import json
+import csv, io, json, re
 from datetime import datetime
 from html import escape as e
 from pathlib import Path
 from urllib.parse import quote
-from . import attachments, db, md
+from . import artifacts, attachments, db, md
 
 CSS = Path(__file__).with_name("ui.css").read_text(encoding="utf-8")
 JS = Path(__file__).with_name("ui.js").read_text(encoding="utf-8")
 
 # Small line icons keep the web UI self-contained on an offline LAN.
 ICONS = {
+    "folder": "M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M3 10h18",
+    "download": "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+    "diff": "M9 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4m6-16h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M12 3v18M5 12h4m6 0h4m-2-2v4",
+    "report": "M5 2h10l4 4v16H5zM9 8h3M9 12h6M9 16h6",
+    "table": "M3 4h18v16H3zM3 9h18M3 14h18M10 9v11",
     "task": "M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3 M9 3h6v4H9z M8 12h8 M8 16h5",
     "settings": "M3 7h3m5 0h10M3 17h10m5 0h3 M6 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0 M13 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0",
     "history": "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l3 2",
@@ -300,9 +305,156 @@ def guide_block(g: dict | None) -> str:
                "like before sending.</p>" if g.get("instructions")
                else "<p class=mute>It suggested no further instructions.</p>") + "</div>")
 
+def artifact_actions(tid, listing):
+    base = f"/t/{tid}/artifacts"
+    buttons = []
+    if listing.git:
+        buttons.append(f'<a class=tool href="{base}/diff">{icon("diff")}View diff</a>')
+    if listing.files and not listing.limited and listing.size <= artifacts.MAX_ZIP:
+        buttons.append(f'<a class="tool primary" href="{base}/workspace.zip" download>'
+                       f'{icon("download")}Download ZIP</a>')
+    return f'<div class=btns>{"".join(buttons)}</div>'
+
+
+def file_row(tid, f):
+    base = f"/t/{tid}/artifacts"
+    href = f"{base}/file/{quote(f.name)}"
+    view = ""
+    if f.suffix in artifacts.TEXT:
+        view = f"{base}/preview/{quote(f.name)}"
+    elif f.suffix in artifacts.IMAGES and f.size <= artifacts.MAX_IMAGE:
+        view = f"/t/{tid}/w/{quote(f.name)}"
+    directory, _, name = f.name.rpartition("/")
+    kind = ("report" if f.suffix in artifacts.MARKDOWN else
+            "table" if f.suffix in (".csv", ".tsv") else "file")
+    sub = (e(directory) + " · " if directory else "") + attachments.size_label(f.size)
+    preview_link = f'<a class=peek href="{view}" aria-label="Preview {e(f.name)}">Preview</a>' if view else ""
+    return (f'<li><a class=filelink href="{view or href}"><i class="filetype {kind}">{icon(kind)}</i>'
+            f'<span>{e(name)}<small>{sub}</small></span></a>{preview_link}'
+            f'<a class=save href="{href}" title="Download {e(name)}" aria-label="Download {e(f.name)}"'
+            f' download>{icon("download")}</a></li>')
+
+
+def file_panel(tid, listing, query=None):
+    base = f"/t/{tid}/artifacts"
+    all_files = query is not None
+    files = listing.files
+    n = len(files)
+    top = (f'<div class=art-head><div><h2>{icon("folder")}Artifacts <span class=count>{n}</span></h2>'
+           f'<p class=hint>{attachments.size_label(listing.size)} · Workspace files</p></div>'
+           f'{artifact_actions(tid, listing)}</div>')
+    if listing.limited:
+        top += '<p class=hint>Partial listing. Open the workspace on the worker for all files.</p>'
+    elif listing.size > artifacts.MAX_ZIP:
+        top += '<p class=hint>Over 2 GB. Download files individually.</p>'
+    foot = ""
+    if all_files:
+        q = query.get("q", [""])[0].strip()[:150]
+        top += (f'<form class=search method=get action="{base}"><input type=search name=q value="{e(q)}" '
+                'aria-label="Filter files by name or folder" placeholder="File name or folder">'
+                '<button class=quiet>Search</button></form>')
+        if q:
+            files = [f for f in files if q.casefold() in f.name.casefold()]
+            top += f'<p class=hint>{len(files)} matches · <a href="{base}">Clear search</a></p>'
+        start = query.get("start", [""])[0]
+        start = int(start) if re.fullmatch("[0-9]{1,5}", start) else 0
+        limit = 100
+        links = [f'<a href="{base}?q={quote(q)}&amp;start={i}">{text}</a>'
+                 for i, text in ((max(0, start-limit), "← Previous"), (start+limit, "Next →"))
+                 if 0 <= i < len(files) and i != start]
+        foot = f'<div class=split>{"".join(links)}</div>' if links else ""
+    else:
+        start, limit = 0, 5
+        if n > limit:
+            foot = f'<a class=all-files href="{base}">View all {n} files {icon("open")}</a>'
+    rows = "".join(file_row(tid, f) for f in files[start:start+limit])
+    content = f'<ul class=art-files>{rows}</ul>' if rows else '<p class=mute>No files to show.</p>'
+    return f'<section class="card artifacts" id=artifacts>{top}{content}{foot}</section>'
+
+
+def artifact_page(tid, title, body):
+    return page(f"{title} · Task #{tid}", f'<div class=artifact-page>'
+                f'<a class=back href="/t/{tid}#artifacts">← Task #{tid}</a>{body}</div>', section="Queue")
+
+
+def export_notice(tid, message):
+    return artifact_page(tid, "Artifacts", f'<p class=msg>{e(message)}</p>')
+
+
+def artifact_index(tid, listing, query):
+    return artifact_page(tid, "Artifacts", file_panel(tid, listing, query))
+
+
+def preview(tid, f, data):
+    text = data.decode("utf-8-sig", errors="replace")
+    short = len(data) < f.size
+    if f.suffix in artifacts.MARKDOWN:
+        try:
+            body = md.render(text)
+        except (RecursionError, ValueError, IndexError):
+            body = f"<pre>{e(text)}</pre>"
+    elif f.suffix in (".csv", ".tsv"):
+        rows = []
+        try:
+            for i, row in enumerate(csv.reader(io.StringIO(text), delimiter="," if f.suffix == ".csv" else "\t")):
+                if i >= 201:
+                    short = True
+                    break
+                tag = "th" if i == 0 else "td"
+                short |= len(row) > 50
+                cells = "".join(f"<{tag}>{e(cell)}</{tag}>" for cell in row[:50])
+                rows.append(f"<tr>{cells}</tr>")
+            body = ('<p class=scroll-tip>Scroll the table to see more columns and rows.</p>'
+                    '<div class="tbl data-grid" tabindex=0><table>' + "".join(rows) + '</table></div>')
+        except csv.Error:
+            body = f"<pre>{e(text)}</pre>"
+    else:
+        body = f"<pre><code>{e(text)}</code></pre>"
+    note = "<p class=msg>Preview shortened. Download the file for the full content.</p>" if short else ""
+    return artifact_page(tid, f.name, f"""<div class=heading><div><h1>{e(f.name)}</h1>
+<p>Preview · {attachments.size_label(f.size)}</p></div>
+<a class="tool primary" href="/t/{tid}/artifacts/file/{quote(f.name)}" download>{icon('download')}Download</a></div>
+{note}<article class="card md preview">{body}</article>""")
+
+
+def diff_page(tid, base, head, patch):
+    if not patch:
+        return export_notice(tid, "No changes to display for the committed workspace files.")
+    groups = re.split(r"(?m)(?=^diff --git )", patch.decode("utf-8", errors="replace"))[1:]
+    panels = []
+    for group in groups:
+        lines = group.rstrip("\n").split("\n")
+        name = lines[0].partition(" b/")[2] or lines[0][11:]
+        counts = {"+": 0, "-": 0}
+        output = []
+        hunk = False
+        for line in lines[1:]:
+            if line == "GIT binary patch":
+                output.append('<span class=meta>Binary content included in the patch.</span>')
+                break
+            if line.startswith("@@"):
+                hunk = True
+            if not hunk and line.startswith(("index ", "--- ", "+++ ")):
+                continue
+            style = "meta" if not hunk or line.startswith("@@") else "plain"
+            if hunk and line[:1] in counts:
+                counts[line[0]] += 1
+                style = "plus" if line[0] == "+" else "minus"
+            output.append(f'<span class={style}>{e(line)}</span>')
+        panels.append(f'<details class="card patch"{" open" if not panels else ""}>'
+                      f'<summary><span>{e(name)}</span><b class=plus>+{counts["+"]}</b>'
+                      f'<b class=minus>−{counts["-"]}</b></summary>'
+                      f'<pre tabindex=0>{"".join(output)}</pre></details>')
+    title = f"""<div class=heading><div><h1>Code diff</h1>
+<p>{len(groups)} changed file{'s' if len(groups) != 1 else ''} · {e(base)} → {e(head)}</p></div>
+<div class=btns><button type=button class=quiet id=toggle-diffs hidden>Expand all</button>
+<a class="tool primary" href="/t/{tid}/artifacts/changes.patch" download>{icon("download")}Download patch</a></div></div>"""
+    return artifact_page(tid, "Code diff", title + '<div class=patches>' + "".join(panels) + "</div>")
+
+
 def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots=(),
          usage=None, detail: dict | None = None, guide: dict | None = None,
-         readonly: bool = False, elsewhere: str = "") -> str:
+         readonly: bool = False, elsewhere: str = "", listing=None) -> str:
     """One task: what it is, what to do with it, how its runs went, and its result. On a wide
     screen the attachments, run record and follow-up actions sit to the right of the task.
     On smaller screens those sections follow the result.
@@ -437,17 +589,24 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 <div class=btns><button name=action value=resubmit>{again}</button>{ask}</div>
 <p class=help>{help_}</p></form></details>""")
 
+    if listing and not readonly and (listing.files or listing.git or listing.limited):
+        main.append(file_panel(tid, listing))
+
     if result is not None:
         switch = ""
         if not readonly:
             link = f"<a href=/t/{tid}>formatted</a>" if raw else f"<a href=/t/{tid}?raw=1>plain text</a>"
-            switch = f"<p class=hint>Show as {link}</p>"
+            switch = (f'<div class=split><span>Show as {link}</span>'
+                      f'<a href="/t/{tid}/artifacts/report.md" download>{icon("download")} Run report</a></div>')
         # The generated result file repeats the task header and prompt. Only shorten
         # an exact match in formatted view. Plain text always shows the saved file.
         prefix = f"# Task {tid}\n\n{t['prompt']}\n\n"
         if t["criteria"]:
             prefix += f"Done when: {t['criteria'].strip()}\n\n"
         formatted = result.removeprefix(prefix) if result.startswith(prefix + "## ") else result
+        if listing and listing.files and not raw and not readonly:
+            # The structured file browser supersedes the dispatcher's flat list.
+            formatted = re.sub(r"\n## Files in [^\n]+\n\n(?:- [^\n]+\n)+\n", "\n", formatted, count=1)
         shown = f"<pre>{e(result)}</pre>" if raw and not readonly else md.render(formatted)
         if status in ("queued", *db.ACTIVE):
             main.append(f"<details class=card{' open' if raw else ''}>"

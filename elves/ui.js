@@ -113,3 +113,18 @@
     });
   }
 })();
+
+// The per-file disclosures also work independently, including without JS.
+(() => {
+  const toggle = document.getElementById('toggle-diffs');
+  if (!toggle) return;
+  const files = Array.from(document.querySelectorAll('details.patch'));
+  const expanded = () => files.every(file => file.open);
+  const update = () => { toggle.textContent = expanded() ? 'Collapse all' : 'Expand all' };
+  toggle.hidden = files.length < 2;
+  toggle.onclick = () => {
+    const open = !expanded();
+    files.forEach(file => { file.open = open });
+  };
+  files.forEach(file => file.addEventListener('toggle', update));
+})();

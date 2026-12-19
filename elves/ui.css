@@ -248,3 +248,61 @@ max-width:18em;overflow-wrap:break-word}
 .feedback { font-size:14px; line-height:1.55 }
 #feedback:target { border-color:var(--accent); scroll-margin:12px }
 .feedback h1,.feedback h2,.feedback h3 { font-size:15px }
+
+/* Generated files and their standalone preview and comparison pages. */
+.art-head,.art-head h2,.tool,.art-files li,.all-files,.save { display:flex; align-items:center }
+.art-head { justify-content:space-between; flex-wrap:wrap; gap:14px; padding-bottom:16px }
+.art-head h2 { font-size:18px; gap:9px; margin:0 }
+.art-head .hint { margin:4px 0 0 28px; font-variant-numeric:tabular-nums }
+.tool,.save,.peek,.all-files,.back { font-size:14px; font-weight:600 }
+.tool,.save { border:1px solid var(--edge); border-radius:9px; gap:8px; padding:8px 13px; min-height:40px; background:var(--card) }
+.tool.primary,.tool.primary .ico { color:var(--on-accent) }
+.tool.primary { background:var(--accent); border-color:transparent }
+.tool:hover,.save:hover,.all-files:hover { text-decoration:none; background:var(--soft); border-color:var(--accent) }
+.tool.primary:hover { background:var(--accent); filter:brightness(1.08) }
+.art-files { list-style:none; margin:0; padding:0 }
+.art-files li { gap:18px; border-top:1px solid var(--line); padding:11px 0 }
+.art-files li:last-child { padding-bottom:0 }
+.art-files .filelink { flex:1; min-width:0 }
+.art-files .filetype { padding:9px; background:var(--off-bg) }
+.art-files .filetype .ico { color:var(--mute) }
+.art-files .report { background:var(--soft) }
+.art-files .report .ico { color:var(--accent) }
+.art-files .table { background:var(--done-bg) }
+.art-files .table .ico { color:var(--done) }
+.peek { padding:9px 0 }
+.save { justify-content:center; width:40px; padding:0; border-color:var(--line) }
+.all-files { margin-top:18px; padding:10px; border-radius:9px; justify-content:center; gap:7px; background:var(--raised) }
+.artifacts .search { margin-bottom:16px }
+.artifacts .hint+.art-files { margin-top:14px }
+.artifact-page .back { display:inline-block; margin-bottom:20px }
+.artifact-page h1 { font-size:24px; overflow-wrap:anywhere; margin-bottom:5px }
+.artifact-page .heading>div { min-width:0 }
+.preview { line-height:1.65 }
+.preview .tbl { padding-bottom:8px }
+.preview th { background:var(--soft) }
+.preview td,.preview th { overflow-wrap:anywhere }
+.preview .data-grid { max-height:65vh; overflow:auto; border:1px solid var(--line); border-radius:9px; padding:0 }
+.preview .data-grid table { border-collapse:separate; border-spacing:0 }
+.preview .data-grid th,.preview .data-grid td { border-width:0 1px 1px 0; max-width:30em; padding:8px 12px }
+.preview .data-grid th { position:sticky; top:0; z-index:1 }
+.preview .data-grid tr:nth-child(even) td { background:var(--field) }
+.patches { display:grid; gap:12px; grid-template-columns:minmax(0,1fr) }
+details.patch { padding:0; overflow:hidden }
+details.patch>summary { padding:14px 18px; font:600 14px/1.5 ui-monospace,monospace }
+details.patch>summary span { flex:1; overflow-wrap:anywhere }
+details.patch[open]>summary+pre { margin:0; background:var(--field); border-top:1px solid var(--line); overflow:auto; max-height:65vh }
+.patch pre span { display:block; white-space:pre; width:max-content; min-width:100%; min-height:1.6em; padding:0 18px; tab-size:4 }
+.patch .meta { color:var(--mute); background:var(--off-bg) }
+.patch .plus { color:var(--done); background:var(--done-bg) }
+.patch .minus { color:var(--bad); background:var(--bad-bg) }
+.patch b { padding:2px 7px; border-radius:6px; font-size:13px }
+@media (max-width:600px) {
+  .art-head .btns { width:100% }
+  .art-head .tool { flex:1; justify-content:center; padding-inline:6px; white-space:nowrap; font-size:13px }
+  .art-files li { gap:10px }
+  .art-files .filetype { display:none }
+  .art-files .filelink,.peek { font-size:13px }
+  .patch pre span { padding-inline:10px }
+  details.patch>summary { padding:12px; font-size:13px }
+}
