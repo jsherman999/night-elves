@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   timeouts INTEGER NOT NULL DEFAULT 0        -- agent runs stopped at the time limit, then continued
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status, priority, id);
+CREATE TABLE IF NOT EXISTS soak_repairs (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  revision TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  day TEXT NOT NULL,
+  cases TEXT NOT NULL,
+  UNIQUE (revision, signature)
+);
 CREATE TABLE IF NOT EXISTS spend (
   ts TEXT NOT NULL,
   backend TEXT NOT NULL,
@@ -54,6 +62,7 @@ CREATE TABLE IF NOT EXISTS spend (
 CREATE INDEX IF NOT EXISTS spend_ts ON spend(backend, ts);
 """
 TIERS = ("auto", "local", "frontier", "agent")  # 'job' is reserved for internal schedules
+REPAIR = "panzer-repair"
 ACTIVE = ("planning", "running", "review")  # a run is working on it; hands off
 EDITABLE = ("queued", "failed", "cancelled")
 
@@ -140,6 +149,9 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         raise LookupError(f"no task #{task_id}")
     if t["tier"] == "job" and fields != {"status": "cancelled"}:
         raise ValueError("Scheduled jobs can only be cancelled or archived.")
+    if t["source"] == REPAIR and (fields.get("push_target") or
+            {"prompt", "criteria", "tier"} & fields.keys()):
+        raise ValueError("Soak repairs have fixed instructions and stay local for review.")
     _check(fields.get("prompt"), fields.get("priority"), fields.get("tier"),
            json.loads(t["files"] or "[]"), vision)
     if "prompt" in fields:

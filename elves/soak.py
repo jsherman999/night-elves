@@ -44,6 +44,16 @@ def _source(root, cache):
         if not cache.is_file():
             raise
         data, cached = cache.read_bytes(), True
+    sha = unpack(root, data)
+    if not cached:
+        with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as tmp:
+            tmp.write(data)
+        Path(tmp.name).replace(cache)
+    return sha, cached
+
+
+def unpack(root, data, *, project=False):
+    """Expand only game source and, for verification, the pinned project's test inputs."""
     if len(data) > MAX_BYTES:
         raise ValueError("Panzer War archive too large")
     with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
@@ -55,19 +65,23 @@ def _source(root, cache):
         if not re.fullmatch(r"[a-f0-9]{40}", sha):
             raise ValueError("Missing GitHub revision")
         for item in archive:
-            match = re.fullmatch(r"panzer-war-main/(packages/(?:hex|pl)/src/[\w.-]+\.ts)", item.name)
-            if match and item.isfile() and not item.name.endswith(".test.ts"):
-                path = root / match[1]
+            if not item.isfile() or not item.name.startswith("panzer-war-main/"):
+                continue
+            name = item.name.removeprefix("panzer-war-main/")
+            game = re.fullmatch(r"packages/(?:hex|pl)/src/[\w.-]+\.ts", name)
+            inputs = re.fullmatch(
+                r"(?:(?:apps/web|packages/hex|packages/pl)/)?package\.json|"
+                r"README\.md|docs/rulings\.md|pnpm-(?:lock|workspace)\.yaml|tsconfig\.json|"
+                r"vitest\.config\.ts|eslint\.config\.js|"
+                r"apps/web/(?:index\.html|vite\.config\.ts|src/[\w.-]+\.(?:tsx?|css))", name)
+            if (game and not name.endswith(".test.ts")) or (project and (game or inputs)):
+                path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(archive.extractfile(item).read())
     for package in ("pl", "hex"):
         if not (root / "packages" / package / "src/index.ts").is_file():
             raise ValueError(f"Missing Panzer War {package} package")
-    if not cached:
-        with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as tmp:
-            tmp.write(data)
-        Path(tmp.name).replace(cache)
-    return sha, cached
+    return sha
 
 
 def _node(cfg, root, *args):
@@ -75,26 +89,43 @@ def _node(cfg, root, *args):
     env = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(root)}
     code, output = verify.run_check(cmd, root, env, 10, [*verify.secrets(cfg), Path.home()])
     if code is None:
-        raise RuntimeError("Game exceeded 10 seconds")
+        if args:
+            return {"error": "Game exceeded 10 seconds"}
+        raise RuntimeError("Scenario discovery timed out")
     if code:
         raise RuntimeError(f"Node exited {code}: {output[:450]}")
     return json.loads(output)
 
 
-def run(cfg, day):
+def run(cfg, day, *, repair=None):
     with tempfile.TemporaryDirectory(prefix="panzer-") as work:
         root = Path(work)
-        sha, cached = _source(root, Path(cfg["paths"]["db"]).with_name("panzer-war.tar.gz"))
+        cache = Path(cfg["paths"]["db"]).with_name("panzer-war.tar.gz")
+        sha, cached = _source(root, cache)
         shutil.copyfile(RUNNER, root / RUNNER.name)
         ids = _node(cfg, root)
         if (not isinstance(ids, list) or not 1 <= len(ids) <= GAMES
                 or not all(isinstance(s, str) and re.fullmatch(r"s[0-9]+", s) for s in ids)
                 or len(set(ids)) != len(ids)):
             raise ValueError("Invalid Panzer War scenario list")
-        return _games(cfg, root, ids, day, sha, cached)
+        cases = []
+        report, error = _games(cfg, root, ids, day, sha, cached, cases=cases)
+        if error and repair:
+            report += "\n\n## Automatic repairs\n\n"
+            if cached:
+                report += "Offline run. No repairs queued for a potentially stale revision."
+            elif not cases:
+                report += "No engine failure identified. Check the runner and its dependencies."
+            else:
+                try:
+                    report += repair(root, sha, cache, cases)
+                except Exception as exc:
+                    # Never replace the original failure evidence with a queue error.
+                    report += f"Could not finish queuing repairs. {type(exc).__name__} · {str(exc)[:300]}"
+        return report, error
 
 
-def _games(cfg, root, ids, day, sha, cached):
+def _games(cfg, root, ids, day, sha, cached, *, cases=None):
     first = (day - date(2025, 1, 1)).days * GAMES + 1
     counts, failures, moves = Counter(), [], 0
     table = ["| Scenario | Seeds | Allied | German | Draw | Failed |", "|---|---|---|---|---|---|"]
@@ -109,6 +140,8 @@ def _games(cfg, root, ids, day, sha, cached):
             try:
                 game = _node(cfg, root, sid, str(seed))
                 if isinstance(game, dict) and "error" in game:
+                    if cases is not None:
+                        cases.append((sid, seed, game))
                     action = game.get("action") or {}
                     detail = (f"{game['error']} · {game.get('scenario', sid)} · "
                               f"turn {game.get('turn', '?')}, {game.get('side', '?')} "
@@ -159,7 +192,13 @@ def process(cfg, conn, task, log):
     db.update(conn, tid, backend="panzer_soak")
     try:
         day = datetime.fromisoformat(task["run_after"]).astimezone().date()
-        report, error = run(cfg, day)
+        if cfg["jobs"]["panzer_repair"]:
+            from . import repairs
+            def queue(root, sha, cache, cases):
+                return repairs.queue(cfg, conn, task, day, root, sha, cache, cases)
+            report, error = run(cfg, day, repair=queue)
+        else:
+            report, error = run(cfg, day)
     except Exception as exc:  # Isolate job failures from the rest of the queue.
         error = f"Soak interrupted. {type(exc).__name__} · {str(exc)[:600]}"
         report = "## Panzer War could not complete\n\n" + error

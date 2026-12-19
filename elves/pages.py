@@ -501,6 +501,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     no files; elsewhere is the full site's address, to point to."""
     tid, status = t["id"], t["status"]
     job = t["tier"] == "job"
+    repair = t["source"] == db.REPAIR
     keys = t.keys()
     publication = t["publish_state"] if "publish_state" in keys else None
     if lan and (t["push_target"] or publication in ("failed", "retry", "sending")):
@@ -567,6 +568,17 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 
     # Keep previously submitted data and editable fields in one place.
     main, side = [], []
+    if repair:
+        parent = t["parent_id"]
+        note = (f'<a href="/t/{parent}">Original soak #{parent}</a> · '
+                "The host replays the failures, tests the proposed fix and repeats all 100 games.")
+        download = ""
+        if status == "done":
+            note += " Independent review passed. The patch is ready for your review and has not been published."
+            if not readonly:
+                download = (f'<p><a href="/t/{tid}/artifacts/file/panzer-repair.patch" download>'
+                            'Download tested patch</a></p>')
+        main.append(f'<section class=card><h2>Panzer War repair</h2><p>{note}</p>{download}</section>')
     if publication:
         target, oid = t["publish_target"], t["publish_oid"]
         label = {"failed": "Push failed", "retry": "Push queued", "sending": "Publishing",
@@ -581,7 +593,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 <p>Retry this exact reviewed commit without running the coding agent again.
 <a href=/github>Check App access</a></p><button>Retry push only</button></form>"""
         main.append(f'<section class="card github"><h2>{label}</h2><p>{e(target)} · {commit}</p>{retry}</section>')
-    if job or readonly or status not in db.EDITABLE:
+    if job or repair or readonly or status not in db.EDITABLE:
         about = f'<div class=read>{e(t["prompt"])}</div>'
         if t["criteria"]:
             about += f'<div class=label>Done when</div><div class=read>{e(t["criteria"])}</div>'
@@ -629,14 +641,14 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     if job:
         side.append("<section class=card><h2>Nightly job</h2><p>100 bot games at 01:00 local time. "
                     "Each night has its own result. Skipping a night leaves later nights scheduled. "
-                    "No model calls or API charges.</p></section>")
+                    "The games use no model calls. Any coding repairs run as separate tasks.</p></section>")
     elif detail is not None:
         side.append(run_record(t, detail))
     if readonly:
         where = (f"<a href='{e(elsewhere.rstrip('/'))}/t/{tid}'>the main site</a>"
                  if elsewhere else "the main site")
         side.append(f"<p class=hint>Read-only access. Open {where} to change this task.</p>")
-    elif not job and status not in db.ACTIVE:
+    elif not job and not repair and status not in db.ACTIVE:
         ran = bool(result or t["last_error"] or t["feedback"])
         pending = bool(guide and guide["state"] == "pending")
         queued = status == "queued"

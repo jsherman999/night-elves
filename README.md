@@ -263,6 +263,53 @@ substitute the reported scenario and seed in this command.
 node --permission --allow-fs-read=. ~/src/night-elves/elves/panzer_soak.mjs s01 1000
 ```
 
+#### Automatic repairs for reproducible failures
+
+To enable repairs, set `panzer_repair = true` alongside `panzer_war = true` in
+`[jobs]`. Both settings default to off. The soak itself uses no models. Repairs
+use the configured coding agents, an independent command-line reviewer in
+`roles.agent_review`, and the normal retry limits, budgets and time windows.
+
+Prepare a private copy of the locked test tools once, using a trusted checkout
+of `jsherman999/panzer-war` and the game's pinned pnpm version. Run these commands
+from the game repository on the Studio. For a custom queue path, put
+`panzer-tools` beside the queue database.
+
+```sh
+tools="$HOME/.night-elves/panzer-tools"
+mkdir -p "$tools"
+git archive HEAD package.json pnpm-lock.yaml pnpm-workspace.yaml \
+  packages/pl/package.json packages/hex/package.json apps/web/package.json \
+  | tar -xf - -C "$tools"
+(cd "$tools" && pnpm install --frozen-lockfile --ignore-scripts)
+```
+
+When a dependency manifest or lockfile changes, refresh these tools from
+the reviewed revision. Verification stops on a mismatch. No agent installs
+dependencies as part of the host checks.
+
+1. The failed soak stays visible and links to its repair tasks. Night Elves
+   replays failing seeds on the exact game revision. Cached offline runs,
+   runner errors and failures that do not reproduce remain in the report.
+2. One repair is queued per failure type and action on that revision. The
+   duplicate check survives restarts, retries, cancellations and later nights.
+   Retry the linked task to revisit a failed or cancelled repair.
+3. The agent works on a private copy of the failing revision. The host accepts
+   changes to existing engine or bot TypeScript files and a new Vitest regression
+   test. It reconstructs a clean project for verification and ignores agent
+   commands. The new test must fail on the original code. The proposed fix must
+   pass the failing seeds, lint, type checking, the complete test suite, a web
+   build and the original 100-game soak. Failures go back to the agent with
+   details. An unrelated failure in that batch also blocks acceptance.
+4. A different reviewer must approve the tested patch. **Done** means the local
+   patch is available for human review. Open the repair task and choose
+   **Download tested patch**. Check it against the commit shown in the report
+   with `git apply --check panzer-repair.patch`. Repairs have no GitHub write
+   authorization. Publication is a separate decision.
+
+Set `panzer_repair = false` to stop creating or running repair tasks while
+continuing the regular soak.
+
 ### Web intake
 
 ```sh

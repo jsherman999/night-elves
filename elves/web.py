@@ -197,6 +197,8 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
             raise LookupError(f"no task #{tid}")
         if t["tier"] == "job":
             raise ValueError("Scheduled jobs can only be cancelled or archived.")
+        if t["source"] == db.REPAIR:
+            raise ValueError("Soak repairs have fixed instructions and stay local for review.")
         if action == "guide":
             return guide.start(cfg, conn, t, result_text(cfg, t))
         extra = str(d.get("extra") or "").strip()
