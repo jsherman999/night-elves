@@ -320,9 +320,37 @@ Local models cost nothing.
 It reloads each minute while it is in front and scrolled to the top.
 `/dashboard.json` gives the figures to a script with the bearer token.
 
+### Trusted Tailscale devices
+
+By default the main site requires a token. To recognize a specific phone or
+computer through [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve),
+set all four fields in the existing `[web]` section and restart the web service.
+Use the client's login and addresses from `tailscale status --json`.
+
+```toml
+host = "127.0.0.1"
+public_url = "https://studio.example.ts.net"
+tailscale_login = "you@example.org"
+tailscale_ips = ["100.100.101.102"]
+```
+
+List individual device addresses, including their Tailscale IPv6 addresses
+if used. Serve must proxy directly to the loopback listener. The main site
+checks both the account and the device address on each request. A match
+grants full control including GitHub approvals. A trusted phone can open
+`/github` in a private tab without first signing in. The queue and dashboard
+show **Trusted Tailscale device**. Each push still needs a target.
+
+Use a trusted host. On macOS this requires the system Tailscale network
+extension. Night Elves uses `lsof` to reject direct connections from programs
+running as the same user, including task checks. Other local accounts still
+need to be trusted. Never expose that listener on another
+network interface or through a second proxy. Remove the device addresses and
+login and restart the service to turn off automatic access. Previously issued
+login cookies remain valid until sign-out or rotation of the main token.
+
 ### LAN dashboard and queue
 
-The main site on port 8377 keeps its normal sign-in, including over Tailscale.
 The optional second listener supports three access levels. Its view token
 always grants read-only access.
 

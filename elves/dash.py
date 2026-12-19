@@ -447,7 +447,7 @@ def _items(rows, task_ref, empty: str, note: str) -> str:
             f"<tr><td class=n><b>{e(_money(total))}</b></td><td colspan=4><b>total</b></td></tr></table></div>")
 
 def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = True,
-           sign_out: bool = True) -> str:
+           sign_out: bool = True, trusted: bool = False) -> str:
     """links: this is the full site, with the queue to go back to (the view-only server has
     none). tasks: whether task numbers link to task pages."""
     st, now, names = d["state"], d["now"], d["names"]
@@ -486,6 +486,7 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
         click = f" click' data-open={dlg} role=button tabindex=0 aria-haspopup=dialog" if dlg else "'"
         return f"<div class='tile{click}><div class=k>{e(k)}</div>{v}</div>"
     access = ('<span class=access>LAN · Full control except GitHub publishing</span>' if links and not sign_out
+              else '<span class=access>Trusted Tailscale device</span>' if trusted
               else '<span>Read only</span>' if not links else '')
     if links and d.get("github"):
         access += f'<a href="{e(d["github"])}">GitHub publishing</a>'

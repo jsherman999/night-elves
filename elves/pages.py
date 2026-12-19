@@ -149,7 +149,7 @@ def push_field(lan=False, site="", app=False, tid=None):
     if lan:
         path = f"/t/{tid}" if tid else "/#new-task"
         where = f'<a href="{e(site.rstrip("/") + path)}">the main site</a>' if site else "the main site"
-        return f'<p class=hint>Sign in on {where} to authorize a GitHub push.</p>'
+        return f'<p class=hint>Open {where} to authorize a GitHub push.</p>'
     lookup = """<p class=hint>Include one GitHub repository in the prompt to look up its default branch.
 <a href=/github>GitHub App settings</a></p>
 <button type=button class=quiet id=suggest-push>Find repo and branch</button>
@@ -205,7 +205,7 @@ def usage_line(t, u, short=False) -> str:
     return f"<p class=use>{' · '.join(bits)}</p>"
 
 def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, archived=None,
-         *, lan: bool = False, site="", app=False) -> str:
+         *, lan: bool = False, site="", app=False, trusted=False) -> str:
     """found: [(task, snippet)] for the search q. archived: the archived tasks, when asked for."""
     waiting = sorted((t for t in rows if t["status"] == "queued"),
                      key=lambda t: (t["run_after"] is None, t["run_after"] or "", t["priority"], t["id"]))
@@ -228,6 +228,7 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
         extra += section("Archived", archived, "Nothing archived.", "unarchive")
         extra += "<p class=hint><a href=/>Hide archived</a></p>"
     access = ("<p class=access>LAN · Full control except GitHub publishing</p>" if lan else
+              "<p class=access>Trusted Tailscale device</p>" if trusted else
               "<form method=post action=/logout><button class='quiet mini'>Sign out</button></form>")
     return page("Queue", f"""<div class=heading><h1>Queue</h1>{access}</div>
 <div class=home><details class=card id=new-task open>

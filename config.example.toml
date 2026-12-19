@@ -316,6 +316,9 @@ token_env = "ELVES_TOKEN"
 sms_allow = []               # e.g. ["+16125550123"]
 max_upload_mb = 2048         # one task's files through the web intake
 public_url = ""              # e.g. "https://studio.tailnet-name.ts.net": digests then link each result
+# Optional device sign-in with Tailscale Serve directly in front of the loopback listener.
+# tailscale_login = "you@example.org"  # exact Tailscale account
+# tailscale_ips = ["100.100.101.102"]  # specific trusted client addresses, IPv4 and/or IPv6
 # view_port = 8378           # optional plain HTTP listener, read-only by default
 # view_host = "0.0.0.0"      # $ELVES_VIEW_TOKEN grants read-only access
 # view_tasks = false         # hide individual task pages for read-only viewers

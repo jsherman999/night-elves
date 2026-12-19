@@ -6,7 +6,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
-import ipaddress, secrets, socket, threading
+import ipaddress, secrets, socket, sys, threading
 from . import artifacts, attachments, dash, db, github_app, guide, pages, policy, publish, when, workflow
 
 MAX_BODY = 64 * 1024
@@ -251,6 +251,43 @@ def task_json(t) -> dict:
     d = {k: t[k] for k in t.keys() if k not in ("images", "pending_review", "publish_stage")}
     return {**d, "files": attachments.files(t)}
 
+def _trusted_serve(web, peer, local, headers):
+    """Only the loopback Serve proxy may identify a configured Tailscale device."""
+    if (not web.get("tailscale_login") or not web.get("tailscale_ips")
+            or web["host"] != "127.0.0.1" or peer != "127.0.0.1" or local != "127.0.0.1"):
+        return False
+    host = urlparse(web["public_url"]).netloc
+    expected = {"Host": host, "X-Forwarded-Host": host, "X-Forwarded-Proto": "https",
+                "Tailscale-User-Login": web["tailscale_login"]}
+    if any(headers.get_all(k, []) != [value] for k, value in expected.items()):
+        return False
+    forwarded = headers.get_all("X-Forwarded-For", [])
+    if len(forwarded) != 1 or "Forwarded" in headers or "X-Real-IP" in headers:
+        return False
+    try:
+        addr = ipaddress.ip_address(forwarded[0])
+        return any(addr == ipaddress.ip_address(ip) for ip in web["tailscale_ips"])
+    except ValueError:
+        return False
+
+def _system_proxy(connection):
+    """On macOS the Serve network extension runs as a system service. Reject
+    connections opened by our own user, including sandboxed agents and checks.
+    Only grant access while our end of this exact connection is established."""
+    if sys.platform != "darwin":
+        return True
+    try:
+        server, client = connection.getsockname(), connection.getpeername()
+        proc = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-a", "-u", str(os.getuid()), f"-iTCP:{server[1]}",
+             "-sTCP:ESTABLISHED", "-Fpn"], stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=3, text=True, env={"PATH": "/usr/bin:/usr/sbin:/bin"})
+    except (OSError, subprocess.SubprocessError):
+        return False
+    local, peer = (f"{host}:{port}" for host, port in (server, client))
+    lines = proc.stdout.splitlines()
+    return (proc.returncode == 0 and f"n{local}->{peer}" in lines and f"n{peer}->{local}" not in lines)
+
 def make_handler(cfg: dict, token: str | None):
     publishing = dict(app=cfg["push"].get("github_app"), site=cfg["web"].get("public_url", ""))
     # The browser cookie is derived from the token, so changing the token signs every browser out.
@@ -265,6 +302,18 @@ def make_handler(cfg: dict, token: str | None):
     registration_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
+        def _trusted_phone(self):
+            if not token or not _trusted_serve(cfg["web"], self.client_address[0],
+                                               self.connection.getsockname()[0], self.headers):
+                return False
+            if not hasattr(self, "_proxy_ok"):
+                self._proxy_ok = _system_proxy(self.connection)
+            return self._proxy_ok
+
+        def _trusted_post(self):
+            return (self._trusted_phone() and
+                    self.headers.get_all("Origin", []) == [cfg["web"]["public_url"].rstrip("/")])
+
         def _send(self, code, body, ctype="application/json", headers=(), *, manifest=False):
             data = (body if isinstance(body, bytes) else body.encode() if isinstance(body, str)
                     else json.dumps(body).encode())
@@ -318,7 +367,8 @@ def make_handler(cfg: dict, token: str | None):
             return urlparse(origin).netloc in hosts
 
         def _authed(self, supplied=None) -> bool:
-            return self._token_ok(supplied) or (self._cookie_ok() and self._same_origin())
+            return (self._token_ok(supplied) or self._trusted_post()
+                    or (self._cookie_ok() and self._same_origin()))
 
         def _cookie(self, value: str, max_age: int) -> str:
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
@@ -480,7 +530,7 @@ def make_handler(cfg: dict, token: str | None):
                 if u.path == "/github/installed":
                     # Ignore all installation identifiers in the redirect.
                     return self._send(200, pages.github_setup(login), HTML)
-                if not self._cookie_ok():
+                if not (self._trusted_phone() or self._cookie_ok()):
                     return self._send(200, pages.sign_in(github=True), HTML)
                 if github_app.path().exists():
                     slug = github_app.load(cfg)["slug"]
@@ -503,8 +553,11 @@ def make_handler(cfg: dict, token: str | None):
                 return self._send(400, pages.github_setup(login, error=str(exc)), HTML)
 
         def do_GET(self, *, lan=False):
-            browser = lan or self._cookie_ok()
+            trusted = self._trusted_phone()
+            browser = lan or trusted or self._cookie_ok()
             u = urlparse(self.path)
+            if lan and u.path == "/github" and publishing["app"] and cfg["web"].get("tailscale_login"):
+                return self._redirect(publishing["site"].rstrip("/") + "/github")
             if u.path in ("/github", "/github/created", "/github/installed"):
                 return self._github(u)
             msg = parse_qs(u.query).get("m", [None])[0]
@@ -532,7 +585,8 @@ def make_handler(cfg: dict, token: str | None):
                     rows = db.list_tasks(conn, limit=300)
                     use = db.usage(conn, [t["id"] for t in [*rows, *(old or []),
                                                             *(t for t, _ in found or [])]])
-                    return self._send(200, pages.home(rows, msg, use, q, found, old, lan=lan, **publishing), HTML)
+                    return self._send(200, pages.home(rows, msg, use, q, found, old, lan=lan,
+                                                       trusted=trusted, **publishing), HTML)
                 finally:
                     conn.close()
             if u.path == "/workflow":  # the flowcharts of how a task is worked
@@ -541,7 +595,7 @@ def make_handler(cfg: dict, token: str | None):
                 return self._send(200, workflow.render(cfg), HTML)
             if u.path in ("/dashboard", "/dashboard.json"):
                 as_json = u.path.endswith(".json")
-                if not (lan or (self._token_ok(None) if as_json else browser)):
+                if not (lan or trusted or (self._token_ok(None) if as_json else browser)):
                     return self._send(401, {"error": "unauthorized"}) if as_json else self._redirect("/")
                 conn = db.connect(cfg["paths"]["db"])
                 try:
@@ -549,9 +603,9 @@ def make_handler(cfg: dict, token: str | None):
                 finally:
                     conn.close()
                 return (self._send(200, dash.to_json(d)) if as_json
-                        else self._send(200, dash.render(d, msg=msg, sign_out=not lan), HTML))
+                        else self._send(200, dash.render(d, msg=msg, sign_out=not lan, trusted=trusted), HTML))
             if u.path == "/tasks" or (m and m.group(1) == "tasks"):
-                if not (lan or self._token_ok(None)):
+                if not (lan or trusted or self._token_ok(None)):
                     return self._send(401, {"error": "unauthorized"})
             elif m:
                 if not browser:
@@ -606,6 +660,8 @@ def make_handler(cfg: dict, token: str | None):
                 return self._send(400, {"error": str(e), "message": f"Not queued: {e}"})
             if u.path == "/login":
                 github = d.get("next") == "/github"
+                if self._trusted_post():
+                    return self._redirect("/github" if github else "/")
                 if self._same_origin() and self._token_ok(str(d.get("token", ""))):
                     return self._redirect("/github" if github else "/", self._cookie(session, 365 * 86400))
                 time.sleep(1)  # slows guessing; the token is long anyway

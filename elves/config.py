@@ -1,7 +1,8 @@
 """Load config.toml and fill in defaults."""
 from __future__ import annotations
-import copy, os, re, tomllib
+import copy, ipaddress, os, re, tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULTS = {
     "paths": {"db": "~/.night-elves/queue.db", "results": "~/.night-elves/results",
@@ -45,6 +46,7 @@ DEFAULTS = {
     "web": {"host": "127.0.0.1", "port": 8377, "token_env": "ELVES_TOKEN", "sms_allow": [],
             "max_upload_mb": 2048,  # one task's files, sent through the web intake
             "public_url": "",  # e.g. the Tailscale address; digests link each result there
+            "tailscale_login": "", "tailscale_ips": [],  # optional trusted Serve device
             # Optional LAN listener. Off while view_port is 0.
             "view_host": "0.0.0.0", "view_port": 0, "view_token_env": "ELVES_VIEW_TOKEN",
             "view_lan_subnet": "",  # optional private IPv4 subnet for direct token-free access
@@ -115,6 +117,20 @@ def load(path: str | None = None) -> dict:
     if cfg["push"]["github_app"]:
         from . import github_app
         github_app.manifest(cfg)  # validate the allowed account and HTTPS callback
+    web = cfg["web"]
+    login, ips = web["tailscale_login"], web["tailscale_ips"]
+    if login or ips:
+        site = urlsplit(web["public_url"])
+        if (web["host"] != "127.0.0.1" or site.scheme != "https" or not site.hostname
+                or not site.hostname.endswith(".ts.net") or site.username is not None
+                or site.password is not None or site.path not in ("", "/") or site.query or site.fragment):
+            raise ValueError("Tailscale sign-in requires loopback and an HTTPS .ts.net public_url")
+        if not isinstance(login, str) or not login.strip() or not isinstance(ips, list) or not ips:
+            raise ValueError("Set both web.tailscale_login and web.tailscale_ips")
+        ranges = [ipaddress.ip_network(net) for net in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
+        for ip in ips:
+            if not isinstance(ip, str) or not any(ipaddress.ip_address(ip) in net for net in ranges):
+                raise ValueError("web.tailscale_ips must contain individual Tailscale addresses")
     day = cfg["budget"]["cycle_day"]
     if not 1 <= day <= 28:
         raise ValueError("budget.cycle_day must be between 1 and 28")
