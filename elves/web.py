@@ -6,8 +6,8 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
-import ipaddress, socket, threading
-from . import artifacts, attachments, dash, db, guide, pages, policy, when, workflow
+import ipaddress, secrets, socket, threading
+from . import artifacts, attachments, dash, db, github_app, guide, pages, policy, publish, when, workflow
 
 MAX_BODY = 64 * 1024
 MAX_FIELD = 1024 * 1024  # a non-file field of a multipart upload (the prompt)
@@ -130,7 +130,7 @@ HTML = "text/html; charset=utf-8"
 ICON = Path(__file__).with_name("icon.png")  # source: assets/icon.svg
 ICON_PATHS = {"/icon.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/favicon.ico"}
 CSP = ("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-       "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+       "form-action 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 
 def result_text(cfg: dict, t) -> str | None:
     """A task's result file, as much of it as a page shows; None when there isn't one."""
@@ -151,6 +151,7 @@ def agent_window_notice(cfg: dict, task, now: datetime) -> str:
     Check all configured choices. An open window does not guarantee remaining quota.
     """
     if (task["tier"] != "agent" or task["status"] != "queued" or task["pending_review"]
+            or ("publish_state" in task.keys() and task["publish_state"] == "retry")
             or not task["run_after"] or task["run_after"] > db.iso(now)):
         return ""
     for offset in range(24):
@@ -183,6 +184,13 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
     unarchive, resubmit (put it back with more instructions) or guide (ask a frontier model
     what those instructions should be)."""
     action = d.get("action") or "save"
+    if action == "publish":
+        if not cfg["push"].get("github_app"):
+            raise ValueError("GitHub App publishing is disabled.")
+        target = d.get("target")
+        publish.destination(cfg, target)
+        db.retry_publish(conn, tid, target, str(d.get("oid") or ""))
+        return f"#{tid} will retry the reviewed commit without running the agent again."
     if action in ("resubmit", "guide"):
         t = db.get(conn, tid)
         if t is None:
@@ -218,6 +226,8 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
     if action != "save":
         raise ValueError(f"unknown action {action!r}")
     fields = {k: d[k] for k in ("prompt", "tier", "priority", "criteria", "push_target") if k in d}
+    if fields.get("push_target") and cfg["push"].get("github_app"):
+        publish.destination(cfg, fields["push_target"])
     if "priority" in fields:
         try:
             fields["priority"] = int(fields["priority"])
@@ -225,25 +235,37 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
             raise ValueError("priority must be a number 1-9") from None
     if "at" in d:
         fields["run_after"] = run_after(str(d["at"] or "").strip() or None)
+    if d.get("queue_push"):
+        if not fields.get("push_target") or not cfg["push"].get("github_app"):
+            raise ValueError("Choose one GitHub push target before queueing.")
+        db.change(conn, tid, ("failed", "cancelled"), vision=attachments.local_vision(cfg),
+                  status="queued", attempts=0, timeouts=0, last_error=None, archived=0,
+                  budget_from=db.iso(), **fields)
+        return f"Queued #{tid} with one approved push to {fields['push_target']}."
     if not fields:
         raise ValueError("nothing to change")
     db.change(conn, tid, vision=attachments.local_vision(cfg), **fields)
     return f"Saved #{tid}"
 
 def task_json(t) -> dict:
-    d = {k: t[k] for k in t.keys() if k not in ("images", "pending_review")}
+    d = {k: t[k] for k in t.keys() if k not in ("images", "pending_review", "publish_stage")}
     return {**d, "files": attachments.files(t)}
 
 def make_handler(cfg: dict, token: str | None):
+    publishing = dict(app=cfg["push"].get("github_app"), site=cfg["web"].get("public_url", ""))
     # The browser cookie is derived from the token, so changing the token signs every browser out.
     # The LAN listener reuses the queue routes without any main-site credentials.
     session = (hmac.new(token.encode(), b"night-elves web session", hashlib.sha256).hexdigest()
                if token else None)
     results = Path(cfg["paths"]["results"]).expanduser().resolve()
     max_upload = int(cfg["web"].get("max_upload_mb", 2048)) * 2**20
+    # Short-lived state is bound to the signed-in browser. Its separate Lax cookie
+    # can accompany GitHub's GET redirect without relaxing the main session cookie.
+    registrations = {}
+    registration_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, code, body, ctype="application/json", headers=()):
+        def _send(self, code, body, ctype="application/json", headers=(), *, manifest=False):
             data = (body if isinstance(body, bytes) else body.encode() if isinstance(body, str)
                     else json.dumps(body).encode())
             self.send_response(code)
@@ -252,7 +274,13 @@ def make_handler(cfg: dict, token: str | None):
             if not any(k == "Cache-Control" for k, _ in headers):
                 self.send_header("Cache-Control", "no-store")
             if ctype == HTML:
-                self.send_header("Content-Security-Policy", CSP)
+                self.send_header("Content-Security-Policy", CSP.replace("form-action 'self'",
+                    "form-action 'self' https://github.com") if manifest else CSP)
+                # Browsers send Origin: null for form submissions under no-referrer.
+                # Suppress the registration code on the callback page only.
+                callback = urlparse(self.path).path in ("/github/created", "/github/installed")
+                self.send_header("Referrer-Policy", "no-referrer" if callback else
+                                 "strict-origin" if manifest else "same-origin")
                 self.send_header("X-Content-Type-Options", "nosniff")
             for k, v in headers:
                 self.send_header(k, v)
@@ -426,9 +454,59 @@ def make_handler(cfg: dict, token: str | None):
                 pass
             return self._send(404, pages.export_notice(tid, "This artifact is unavailable."), HTML)
 
+        def _github(self, u):
+            if not token or not cfg["push"].get("github_app"):
+                return self._send(404, {"error": "App publishing is disabled"})
+            login = github_app.owner(cfg)
+            cookie = "__Secure-elves-register"
+            try:
+                if u.path == "/github/created":
+                    query = parse_qs(u.query)
+                    state = query.get("state", [""])[0]
+                    jar = SimpleCookie()
+                    try:
+                        jar.load(self.headers.get("Cookie", ""))
+                    except Exception:
+                        return self._send(403, BAD_TOKEN)
+                    with registration_lock:
+                        secret, until = registrations.get(state, ("", 0))
+                        if (time.monotonic() >= until or cookie not in jar or
+                                not hmac.compare_digest(jar[cookie].value.encode(), secret.encode())):
+                            return self._send(403, BAD_TOKEN)
+                        del registrations[state]
+                    slug = github_app.register(cfg, query.get("code", [""])[0])
+                    return self._send(200, pages.github_setup(login, slug=slug), HTML,
+                                      [("Set-Cookie", f"{cookie}=; Path=/github/created; Secure; Max-Age=0")])
+                if u.path == "/github/installed":
+                    # Ignore all installation identifiers in the redirect.
+                    return self._send(200, pages.github_setup(login), HTML)
+                if not self._cookie_ok():
+                    return self._send(200, pages.sign_in(github=True), HTML)
+                if github_app.path().exists():
+                    slug = github_app.load(cfg)["slug"]
+                    try:
+                        _, info = github_app.installation(cfg)
+                    except github_app.AppError as exc:
+                        return self._send(200, pages.github_setup(login, slug=slug, error=str(exc)), HTML)
+                    return self._send(200, pages.github_setup(login, slug=slug, installed=info), HTML)
+                state, secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+                with registration_lock:
+                    now = time.monotonic()
+                    for key in [k for k, (_, expiry) in registrations.items() if expiry <= now]:
+                        del registrations[key]
+                    registrations[state] = (secret, now + 1800)
+                data = github_app.manifest(cfg)
+                header = f"{cookie}={secret}; Path=/github/created; Max-Age=1800; Secure; HttpOnly; SameSite=Lax"
+                return self._send(200, pages.github_setup(login, manifest=data, state=state), HTML,
+                                  [("Set-Cookie", header)], manifest=True)
+            except github_app.AppError as exc:
+                return self._send(400, pages.github_setup(login, error=str(exc)), HTML)
+
         def do_GET(self, *, lan=False):
             browser = lan or self._cookie_ok()
             u = urlparse(self.path)
+            if u.path in ("/github", "/github/created", "/github/installed"):
+                return self._github(u)
             msg = parse_qs(u.query).get("m", [None])[0]
             if a := ARTIFACT_PATH.fullmatch(u.path):
                 if not browser:
@@ -454,7 +532,7 @@ def make_handler(cfg: dict, token: str | None):
                     rows = db.list_tasks(conn, limit=300)
                     use = db.usage(conn, [t["id"] for t in [*rows, *(old or []),
                                                             *(t for t, _ in found or [])]])
-                    return self._send(200, pages.home(rows, msg, use, q, found, old, lan=lan), HTML)
+                    return self._send(200, pages.home(rows, msg, use, q, found, old, lan=lan, **publishing), HTML)
                 finally:
                     conn.close()
             if u.path == "/workflow":  # the flowcharts of how a task is worked
@@ -503,7 +581,7 @@ def make_handler(cfg: dict, token: str | None):
                           and f.size <= artifacts.MAX_IMAGE][:24] if listing else [])
                 return self._send(200, pages.task(
                     t, self._result(t), msg, raw, shots, use, task_detail(cfg, conn, t),
-                    guide.read(cfg, t["id"]), listing=listing), HTML)
+                    guide.read(cfg, t["id"]), listing=listing, lan=lan, **publishing), HTML)
             finally:
                 conn.close()
 
@@ -527,12 +605,23 @@ def make_handler(cfg: dict, token: str | None):
                     return self._redirect("/?m=" + quote(f"Not queued: {e}"))
                 return self._send(400, {"error": str(e), "message": f"Not queued: {e}"})
             if u.path == "/login":
+                github = d.get("next") == "/github"
                 if self._same_origin() and self._token_ok(str(d.get("token", ""))):
-                    return self._redirect("/", self._cookie(session, 365 * 86400))
+                    return self._redirect("/github" if github else "/", self._cookie(session, 365 * 86400))
                 time.sleep(1)  # slows guessing; the token is long anyway
-                return self._send(401, pages.login("That token didn't match."), HTML)
+                return self._send(401, pages.sign_in("That token didn't match.", github=github), HTML)
             if u.path == "/logout":
                 return self._redirect("/", self._cookie("", 0) if self._same_origin() else None)
+            if (lan or not token) and (d.get("push_target") or d.get("queue_push") or d.get("action") == "publish"):
+                return self._send(403, {"error": "Sign in on the main site to authorize publishing."})
+            if u.path == "/github/suggest":
+                if lan or not token or not publishing["app"] or not self._authed():
+                    return self._send(403, BAD_TOKEN)
+                try:
+                    target = publish.suggest(cfg, str(d.get("prompt") or ""))
+                    return self._send(200, {"target": target})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
             m = TASK_PATH.match(u.path)
             conn = db.connect(cfg["paths"]["db"])
             try:
@@ -540,6 +629,8 @@ def make_handler(cfg: dict, token: str | None):
                     if not lan and not self._authed(d.get("token")):
                         return self._send(401, BAD_TOKEN)
                     try:
+                        if d.get("push_target") and publishing["app"]:
+                            publish.destination(cfg, d["push_target"])
                         text, priority, tier, at, refs = parse_inline(str(d.get("prompt", "")))
                         refs = attachments.parse_refs([*refs, d.get("from") or ""])
                         if d.get("tier") not in (None, "", "auto"):
@@ -568,6 +659,12 @@ def make_handler(cfg: dict, token: str | None):
                         return self._send(401, {"error": "unauthorized"})
                     tid = int(m.group(2))
                     try:
+                        if lan:
+                            # Serialize the permission check with the edit on this connection.
+                            conn.execute("BEGIN IMMEDIATE")
+                            t = db.get(conn, tid)
+                            if t and (t["push_target"] or t["publish_state"] in ("failed", "retry", "sending")):
+                                return self._send(403, {"error": "Open this task on the signed-in site."})
                         msg, code = act(cfg, conn, tid, d), 200
                     except LookupError as e:
                         msg, code = str(e).strip("'\""), 404

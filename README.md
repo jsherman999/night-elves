@@ -273,6 +273,8 @@ the token (HttpOnly, SameSite=Strict, Secure over HTTPS), so changing
 | `GET /tasks/<id>/f/<n>` | its nth file (1-based) |
 | `POST /tasks/<id>` `{"action": "save", "prompt", "tier", "priority", "at", "criteria", "push_target"}` | edit it (`"at": ""` clears the time) |
 | `POST /tasks/<id>` `{"action": "now" \| "cancel" \| "retry"}` | run it within a minute, cancel it, requeue it |
+| `POST /github/suggest` `{"prompt": "..."}` | suggest a default branch without approving a push (App mode) |
+| `POST /tasks/<id>` `{"action":"publish","target":"owner/repo@branch","oid":"..."}` | retry a failed App push for this exact reviewed commit |
 | `POST /tasks/<id>` `{"action": "archive" \| "unarchive"}` | take a finished task off the recent list, or put it back |
 
 A change to a task a run has already started returns 409.
@@ -328,10 +330,11 @@ always grants read-only access.
 |---|---|---|
 | `view_port = 8378` | View token required | View token required |
 | Also set `view_lan_subnet` | Read-only without a token | View token required |
-| Also set `view_lan_control = true` | Full queue control without a token | View token required |
+| Also set `view_lan_control = true` | Queue control except GitHub publishing | View token required |
 
 **Every device on a trusted subnet with full control can see files and logs,
-run agents, use paid models and authorize pushes to allowed destinations.**
+run agents and use paid models.** Use the authenticated main site to approve or
+retry GitHub pushes. LAN controls cannot edit tasks awaiting an approved push.
 Traffic on this port uses plain HTTP. Only enable controls on a network you
 trust. Keep guest devices off that subnet and avoid forwarding this port.
 
@@ -833,40 +836,90 @@ The normal checks, time limits and review still apply. Jobs with a push
 target, pending review or only one remaining attempt or timeout stay on their
 original policy. No paid API fallback is added.
 
-For GitHub, configure the worker account once with `gh auth login` and
-`gh auth setup-git --hostname github.com` if needed. Set
-`github.check_host_login = true` and `github.owner` to check the host's
-identity with a read-only API call. This does not test branch rules or write
-permission. Public reads use anonymous HTTPS. Keep GitHub credentials and
-the SSH agent outside task sandboxes. A private repository needs a separate
-authorized input, such as a snapshot supplied by the owner.
-
 ### Pushing to GitHub
 
-Authorize one destination using the agent tier and the optional **Authorize a GitHub push**
-field on the web form, the `push_target` JSON field, or the CLI.
+#### Connect a private GitHub App
+
+For unattended publishing to one personal account, set these values in the
+existing sections of the worker's `~/.night-elves/config.toml`. Replace
+`your-login` with the same GitHub login in both sections.
+
+```toml
+[github]
+owner = "your-login"
+
+[push]
+owners = ["your-login"]
+github_app = true
+
+[web]
+public_url = "https://your-studio.your-tailnet.ts.net"
+```
+
+1. Restart the web service. Open **GitHub publishing** on the dashboard
+   or visit `/github` on the signed-in HTTPS site. A private Tailscale URL
+   works when the browser can reach it. Keep the browser on the same device
+   during setup.
+2. Sign in to GitHub as the configured owner and choose **Create GitHub App**.
+   GitHub returns to the Studio with a single-use registration code. Finish
+   this step within 30 minutes of opening the form. The App is private and
+   requests Contents and Workflows write access. Workflows write access allows
+   a reviewed change to modify GitHub Actions workflows.
+3. Follow **Install** and choose your account. Choose selected repositories
+   for limited access or all repositories to include future ones. Return to
+   `/github` and check for **Connected**. `elf auth` also checks the installation
+   and its permissions. Repository and branch rules still apply.
+
+The Studio uses [GitHub's manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+to save the App identity and private key in `~/.config/night-elves/github-app.json`
+with mode 0600. Keep this directory outside task workspaces and denied to all
+agents, reviewers and checks. Never upload the file or paste its contents into
+a task. The host obtains a [temporary installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
+for one repository per push. App mode never falls back to the worker's personal
+GitHub login. Use **Manage access on GitHub** to change or remove the installation.
+If the key is compromised, revoke it in the App's GitHub developer settings.
+
+With `push.github_app = false`, the original host Git credential helper is
+used. For that mode, run `gh auth login` and `gh auth setup-git --hostname github.com`
+as needed. `github.check_host_login = true` checks the signed-in account
+against `github.owner`. Both modes keep credentials outside the agent sandbox.
+Public reads use anonymous HTTPS. To work on private code, supply an authorized
+workspace clone with its history. Consider who can see the workspace on your LAN.
+
+#### Approve one destination
+
+On the signed-in site, choose **Authorize a GitHub push** for an agent task.
+In App mode, **Find repo and branch** looks up the default branch for one
+repository named in the prompt. Check or adjust the target before submitting.
+You can also use `push_target` in authenticated JSON requests or the CLI.
 
 ```sh
 elf add -t agent --push-to owner/repo@feature/example 'Fix the tests and commit the change'
 ```
 
-Prompt text and attachments cannot authorize a push. The clone must match the exact GitHub
-repository and branch and the owner must be in `[push].owners`. The agent commits in a
-workspace clone and supplies one `PUSH: <clone folder> <branch>` line. Night Elves
-requires a successful check and any configured review, consumes the permission, then
-attempts a fast-forward push from the host. A failed push is reported as a failed task.
-Changing the prompt, criteria or tier clears permission unless the edit includes a new
-target. A manual requeue always clears permission. The sandbox never receives credentials.
+Prompt text and attachments cannot authorize a push. Editing the prompt,
+criteria or tier clears permission unless the edit includes a new target.
+An ordinary requeue clears it too. For a failed or cancelled task that needs
+a new coding run, set the target and use **Save and queue with push**.
 
-Without authorization the agent works locally. If the task requires a push,
-the agent can report `BLOCKED: PUSH_TARGET` before `STATUS: INCOMPLETE`.
-This or an unauthorized `PUSH:` line stops the task and preserves its files.
-For multiple repositories, start with a read-only audit. Authorize any later
-writes separately for each repository and branch.
+The agent commits in a clean, full clone on the approved branch and reports
+`PUSH: <clone folder> <branch>`. App mode can also identify a single matching
+clone directly inside the workspace. Night Elves pins its commit, runs the
+check and requires an independent command reviewer to inspect and pass it.
+The host imports the same commit from a sandboxed Git bundle into private
+storage. It consumes approval before pushing. The host never runs Git inside
+the agent's clone or force pushes. The task succeeds only when GitHub reports
+the exact commit on the approved branch.
 
-Git is not run on the host inside the agent's clone, whose config and hooks the
-agent controls: the branch is bundled inside the check sandbox, fetched into a
-fresh repository, and pushed from there. The result file says what was pushed.
+If publication fails, use the task's **Retry push only** after checking access
+and branch rules. This reauthorizes only the saved commit, without calling the
+agent. The private snapshot is removed after success or when edits or a new
+run invalidate it. A changed remote history may require a fresh review.
+Earlier blocked tasks without a reviewed snapshot need a new authorized run.
+
+Without authorization the agent works locally. An unauthorized `PUSH:` line
+or `BLOCKED: PUSH_TARGET` stops the task and preserves its files. Authorize
+each repository and branch separately.
 
 ### Tools and network
 

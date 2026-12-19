@@ -54,7 +54,7 @@ def page(title: str, body: str, msg: str | None = None, *, section="", readonly=
             f'<title>{e(title)} · Night Elves</title><style>{CSS}</style></head>'
             f'<body>{nav}<main>{flash}{body}</main>{script}</body></html>')
 
-def sign_in(error=None, *, view=False):
+def sign_in(error=None, *, view=False, github=False):
     label = "View token" if view else "Token"
     help_text = ("The view token gives read-only access. Use the main site to manage tasks." if view
                  else "This browser stays signed in for a year. Changing the token signs everyone out.")
@@ -62,6 +62,7 @@ def sign_in(error=None, *, view=False):
     return page("Sign in", f"""<div class=auth><section class=card>
 <h1 class=brand><img src=/icon.png width=38 height=38 alt="">Night Elves</h1>{err}
 <form method=post action=/login>
+{'<input type=hidden name=next value=/github>' if github else ''}
 <label for=token>{label} (ELVES_{'VIEW_' if view else ''}TOKEN on the Studio)</label>
 <input id=token name=token type=password autocomplete=current-password required autofocus>
 <button>Sign in</button></form><p class=mute>{help_text}</p></section></div>""")
@@ -76,6 +77,32 @@ def when_text(t) -> str:
 
 def login(error: str | None = None) -> str:
     return sign_in(error)
+
+def github_setup(owner, *, manifest=None, state="", slug="", installed=None, error=""):
+    title = "GitHub publishing"
+    body = f"""<div class=heading><h1>{title}</h1></div><section class="card github">
+<h2>{e(owner)}</h2><p>Night Elves publishes only to an approved repository and branch
+after a successful check and an independent review. The key stays on this Studio.</p>"""
+    if manifest:
+        body += f"""<h2>1. Create a private App</h2>
+<p>Sign in as <b>{e(owner)}</b> on GitHub. Approve the suggested name and write access to
+Contents and Workflows. Stay in this browser until GitHub returns you here for installation.</p>
+<form method=post action="https://github.com/settings/apps/new?state={e(state)}">
+<input type=hidden name=manifest value="{e(json.dumps(manifest))}">
+<button>Create GitHub App</button></form>"""
+    elif installed:
+        selection = "All repositories" if installed.get("repository_selection") == "all" else "Selected repositories"
+        body += f"""<h2>Connected · {e(slug)}</h2><p>{selection} · Contents and Workflows write access</p>
+<a href="https://github.com/settings/installations/{int(installed['id'])}">Manage access on GitHub</a>
+<p><a href="/#new-task">Create a task</a></p>"""
+    elif slug:
+        body += f"""<h2>2. Install the App</h2><p>Choose {e(owner)}. Select All repositories to include
+future repositories, or choose specific ones. You can change this selection later on GitHub.</p>
+<a class=button href="https://github.com/apps/{e(slug)}/installations/new">Install {e(slug)}</a>
+<p><a href="/github">Check installation</a></p>"""
+    else:
+        body += '<p><a href="/github">Continue to GitHub publishing</a></p>'
+    return page(title, body + "</section>", error, section="Queue")
 
 TIER_HELP = {
     "auto": "Night Elves chooses an agent, a research model or a written answer based on the task.",
@@ -118,9 +145,18 @@ def settings(t=None):
 {'' if compact else clock}</div>{tier_help(tier)}</div>
 <div class=clock-note>{clock if compact else ''}<p class=hint id=clock-hint>For the nightly run, leave the time blank. You can also enter 2pm or 2026-12-20 07:05.</p></div>"""
 
-def push_field():
-    return """<details class=permit><summary>Authorize a GitHub push</summary>
-<label for=push_target>Agent tasks only. Leave blank to keep changes local.</label>
+def push_field(lan=False, site="", app=False, tid=None):
+    if lan:
+        path = f"/t/{tid}" if tid else "/#new-task"
+        where = f'<a href="{e(site.rstrip("/") + path)}">the main site</a>' if site else "the main site"
+        return f'<p class=hint>Sign in on {where} to authorize a GitHub push.</p>'
+    lookup = """<p class=hint>Include one GitHub repository in the prompt to look up its default branch.
+<a href=/github>GitHub App settings</a></p>
+<button type=button class=quiet id=suggest-push>Find repo and branch</button>
+<p class=hint role=status id=push-status></p>""" if app else ""
+    return f"""<details class=permit><summary>Authorize a GitHub push</summary>{lookup}
+<label for=push_target>Saving or queueing an agent task with this target authorizes one push.
+Leave blank to keep changes local.</label>
 <input id=push_target name=push_target placeholder="owner/repo@branch" autocomplete=off></details>"""
 
 def duration(secs) -> str:
@@ -169,7 +205,7 @@ def usage_line(t, u, short=False) -> str:
     return f"<p class=use>{' · '.join(bits)}</p>"
 
 def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, archived=None,
-         *, lan: bool = False) -> str:
+         *, lan: bool = False, site="", app=False) -> str:
     """found: [(task, snippet)] for the search q. archived: the archived tasks, when asked for."""
     waiting = sorted((t for t in rows if t["status"] == "queued"),
                      key=lambda t: (t["run_after"] is None, t["run_after"] or "", t["priority"], t["id"]))
@@ -191,7 +227,7 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
     if archived is not None:
         extra += section("Archived", archived, "Nothing archived.", "unarchive")
         extra += "<p class=hint><a href=/>Hide archived</a></p>"
-    access = ("<p class=access>LAN · Full control</p>" if lan else
+    access = ("<p class=access>LAN · Full control except GitHub publishing</p>" if lan else
               "<form method=post action=/logout><button class='quiet mini'>Sign out</button></form>")
     return page("Queue", f"""<div class=heading><h1>Queue</h1>{access}</div>
 <div class=home><details class=card id=new-task open>
@@ -205,7 +241,7 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
 <div><label for=files>Attachments <span class=optional>(up to {attachments.MAX_FILES})</span></label>
 <input id=files name=files type=file multiple>
 <p class=hint>Use the agent tier for large files and archives. Images and PDFs need a vision model.</p></div>
-{push_field()}
+{push_field(lan, site, app)}
 <button>Queue task</button></form></details>
 <div class=queue>
 <form method=get action=/ class=search role=search>
@@ -454,7 +490,7 @@ def diff_page(tid, base, head, patch):
 
 def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots=(),
          usage=None, detail: dict | None = None, guide: dict | None = None,
-         readonly: bool = False, elsewhere: str = "", listing=None) -> str:
+         readonly: bool = False, elsewhere: str = "", listing=None, lan=False, site="", app=False) -> str:
     """One task: what it is, what to do with it, how its runs went, and its result. On a wide
     screen the attachments, run record and follow-up actions sit to the right of the task.
     On smaller screens those sections follow the result.
@@ -464,6 +500,9 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     no files; elsewhere is the full site's address, to point to."""
     tid, status = t["id"], t["status"]
     keys = t.keys()
+    publication = t["publish_state"] if "publish_state" in keys else None
+    if lan and (t["push_target"] or publication in ("failed", "retry", "sending")):
+        readonly, elsewhere = True, site
 
     def button(action, label, cls="", confirm=None):
         js = f" onclick=\"return confirm('{e(confirm)}')\"" if confirm else ""
@@ -524,6 +563,20 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 
     # Keep previously submitted data and editable fields in one place.
     main, side = [], []
+    if publication:
+        target, oid = t["publish_target"], t["publish_oid"]
+        label = {"failed": "Push failed", "retry": "Push queued", "sending": "Publishing",
+                 "verified": "Verified on GitHub"}[publication]
+        commit = f"<code>{e(oid)}</code>"
+        if publication == "verified":
+            commit = f'<a href="https://github.com/{e(target.split("@")[0])}/commit/{e(oid)}">{commit}</a>'
+        retry = ""
+        if app and not readonly and publication == status == "failed":
+            retry = f"""<form method=post action=/tasks/{tid}><input type=hidden name=action value=publish>
+<input type=hidden name=target value="{e(target)}"><input type=hidden name=oid value="{e(oid)}">
+<p>Retry this exact reviewed commit without running the coding agent again.
+<a href=/github>Check App access</a></p><button>Retry push only</button></form>"""
+        main.append(f'<section class="card github"><h2>{label}</h2><p>{e(target)} · {commit}</p>{retry}</section>')
     if readonly or status not in db.EDITABLE:
         about = f'<div class=read>{e(t["prompt"])}</div>'
         if t["criteria"]:
@@ -534,6 +587,9 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 <summary>{icon('task')}Task details</summary><div><div class=label>Prompt</div>{about}</div></details>""")
     else:
         permission = ""
+        queue_push = ""
+        if app and not lan and status in ("failed", "cancelled"):
+            queue_push = '<button name=queue_push value=1>Save and queue with push</button>'
         if t["push_target"]:
             permission = (f"<p class=alert>Push authorized for <code>{e(t['push_target'])}</code>. "
                           "Saving or requeueing clears this permission unless you authorize it again.</p>")
@@ -544,9 +600,9 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 {text_field('criteria','Done when',t['criteria'],placeholder='How should the result be checked?',cap=9)}
 </div></section>
 <section class=card><h2>{icon('settings')}Run settings</h2><div class=fields>
-{settings(t)}{permission}{push_field()}
+{settings(t)}{permission}{push_field(lan, site, app, tid)}
 <div class=actions><span class=hint hidden>Unsaved changes</span>
-<button class=quiet type=reset hidden>Discard</button><button>Save changes</button></div>
+<button class=quiet type=reset hidden>Discard</button><button>Save changes</button>{queue_push}</div>
 </div></section></form>""")
 
     if fs := attachments.files(t):

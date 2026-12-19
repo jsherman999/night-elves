@@ -1,6 +1,31 @@
 // The forms and disclosures also work without JavaScript.
 (() => {
   const one = selector => document.querySelector(selector);
+  const suggest = one('#suggest-push');
+  if (suggest) suggest.addEventListener('click', async () => {
+    const status = one('#push-status'), target = one('#push_target'), prompt = one('#prompt');
+    const original = prompt.value, oldTarget = target.value;
+    suggest.disabled = true;
+    status.textContent = 'Checking the default branch on GitHub…';
+    try {
+      const response = await fetch('/github/suggest', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt:original})
+      });
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error || 'Sign in again or enter the target manually.');
+      if (original !== prompt.value || oldTarget !== target.value) throw Error('The form changed. Try again.');
+      target.value = data.target;
+      target.dispatchEvent(new Event('input', {bubbles:true}));
+      const tier = one('#tier');
+      tier.value = 'agent';
+      tier.dispatchEvent(new Event('change', {bubbles:true}));
+      status.textContent = 'Review the suggested target before submitting. Clear it to keep changes local.';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      suggest.disabled = false;
+    }
+  });
   const compose = one('#new-task');
   if (compose) {
     const reveal = () => {

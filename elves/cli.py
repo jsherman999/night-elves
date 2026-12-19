@@ -2,7 +2,7 @@
 from __future__ import annotations
 import argparse, sys
 from datetime import datetime
-from . import attachments, auth, backends, config, db, notify, policy, when
+from . import attachments, auth, backends, config, db, notify, policy, publish, when
 from .dispatcher import Night
 
 def describe(t) -> str:
@@ -88,6 +88,8 @@ def main(argv=None) -> int:
     if args.cmd == "add":
         text = sys.stdin.read() if args.prompt == ["-"] else " ".join(args.prompt)
         try:
+            if args.push_to and cfg["push"].get("github_app"):
+                publish.destination(cfg, args.push_to)
             after = db.iso(when.parse_at(args.at, now)) if args.at else None
             kw = dict(source=args.source, priority=args.priority, tier=args.tier, run_after=after,
                       criteria=args.criteria, push_target=args.push_to)
@@ -152,6 +154,8 @@ def main(argv=None) -> int:
                 if not fields:
                     print("nothing to change; see elf edit --help", file=sys.stderr)
                     return 2
+                if fields.get("push_target") and cfg["push"].get("github_app"):
+                    publish.destination(cfg, fields["push_target"])
                 db.change(conn, args.id, vision=attachments.local_vision(cfg), **fields)
                 print(describe(db.get(conn, args.id)))
         except (LookupError, ValueError) as e:

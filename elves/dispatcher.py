@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib, os, re, subprocess, time, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from . import attachments, backends, db, policy, push, research, verify, webtools
+from . import attachments, backends, db, github_app, policy, publish, push, research, verify, webtools
 from .backends import BackendError, CeilingError, LoginRequired, SpentError, TimedOut
 
 PLAN_SYS = ("You are planning work that a smaller model will carry out. Do not do the task. "
@@ -281,7 +281,7 @@ class Night:
         if task["pending_review"]:
             # Don't spend another coding turn or escalate when only the review was unavailable.
             if (task["backend"] in self.cfg["backends"]
-                    and policy.is_local_agent(self.cfg, task["backend"])
+                    and (policy.is_local_agent(self.cfg, task["backend"]) or self._app_push(task))
                     and policy.names(self.cfg, "agent_review")):
                 return policy.Route(None, task["backend"], None)
             return None
@@ -311,6 +311,11 @@ class Night:
 
     def process(self, task) -> str:
         """Returns the task's new status, or 'skipped' if nothing can take it tonight."""
+        if task["publish_state"] == "retry":
+            if not db.claim(self.conn, task["id"], "running", task):
+                return "skipped"
+            db.update(self.conn, task["id"], publish_state="sending")
+            return self._publish(task["id"])
         task = self.size_up(task)
         if task is None:
             return "skipped"
@@ -330,6 +335,33 @@ class Night:
             return self._process(task, r)
         finally:
             db.add_secs(self.conn, tid, round(time.monotonic() - t0, 1))
+
+    def _app_push(self, task):
+        return bool(task["push_target"] and self.cfg["push"].get("github_app"))
+
+    def _publish(self, tid):
+        task = db.get(self.conn, tid)
+        target, oid, stage = (task[k] for k in ("publish_target", "publish_oid", "publish_stage"))
+        try:
+            note = publish.send(self.cfg, target, oid, stage)
+            status = "done"
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            note = (str(exc) if isinstance(exc, (publish.PublishError, github_app.AppError))
+                    else "Could not verify the push. Check the host and retry the reviewed commit.")
+            status = "failed"
+        self.log(f"  #{tid} publish: {note}")
+        try:
+            with (Path(self.cfg["paths"]["results"]) / f"{tid}.md").open("a") as result:
+                result.write(f"\n## GitHub · {db.iso()}\n\n{note}\n")
+        except OSError:
+            self.log(f"  #{tid} could not append the publication receipt")
+        if status == "done":
+            db.update(self.conn, tid, status=status, publish_state="verified", publish_stage=None,
+                      last_error=None, feedback=None)
+            publish.discard(stage)
+        else:
+            db.update(self.conn, tid, status=status, publish_state="failed", last_error=note)
+        return status
 
     def _process(self, task, r) -> str:
         tid = task["id"]
@@ -377,11 +409,21 @@ class Night:
                     db.update(self.conn, tid, status="failed", last_error=reason, pending_review=None)
                     self.log(f"  #{tid} -> failed: {reason}")
                     return "failed"
+                target = task["push_target"]
+                env = backends.environ(self.cfg["backends"].get(r.executor, {}), str(work))
+                candidate = None
+                if self._app_push(task) and verify.contract(answer)[0] == "DONE":
+                    try:
+                        candidate = publish.candidate(self.cfg, work, target, answer, env)
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        reason = str(exc) if isinstance(exc, ValueError) else "Cannot inspect the clone."
+                        db.update(self.conn, tid, pending_review=None)
+                        return self._retry(task, error=NOT_ACCEPTED + reason, feedback=reason)
                 ok, check, feedback = self._verify(r.executor, work, answer)
                 review, reviewer = "", None
                 if ok:
                     review, reviewer = self._agent_review(task, r.executor, work, answer,
-                                                          check, crit)
+                                                          check, crit, candidate)
                     if review and not passed(review):
                         ok, feedback = False, f"rejected by the reviewer ({reviewer}):\n{review}"
                 if not ok:
@@ -390,8 +432,22 @@ class Night:
                                        accepted=False, review=review, reviewer=reviewer)
                     return self._retry(task, feedback=feedback,
                                        error=NOT_ACCEPTED + feedback.split("\n")[0][:200])
-                env = backends.environ(self.cfg["backends"].get(r.executor, {}), str(work))
-                target = task["push_target"]
+                if self._app_push(task):
+                    if not candidate or not reviewer or reviewer == r.executor or not passed(review):
+                        raise BackendError("Publishing requires an independent PASS verdict.")
+                    try:
+                        stage = publish.freeze(self.cfg, work, target, answer, env, candidate)
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        reason = str(exc) if isinstance(exc, ValueError) else "Cannot save the reviewed commit."
+                        db.update(self.conn, tid, pending_review=None)
+                        return self._retry(task, error=NOT_ACCEPTED + reason, feedback=reason)
+                    oid = candidate[1]
+                    self._write_result(task, r.executor, answer, work, check=check, review=review,
+                                       reviewer=reviewer, pushed=f"Reviewed {target} at {oid}.")
+                    db.update(self.conn, tid, push_target=None, pending_review=None, feedback=None,
+                              publish_target=target, publish_oid=oid, publish_stage=stage,
+                              publish_state="sending", status="running")
+                    return self._publish(tid)
                 if target:
                     # Consume permission before invoking host git, even if it crashes.
                     db.update(self.conn, tid, push_target=None, pending_review=None)
@@ -503,12 +559,15 @@ class Night:
         nobody could do, returns "", so the task goes on as it would without a manager."""
         roles, tid = self.cfg["roles"], task["id"]
         managers = policy.names(self.cfg, role)
-        if not managers or not policy.is_local_agent(self.cfg, executor):
+        publishing = kind == "review" and self._app_push(task)
+        if not managers or not (policy.is_local_agent(self.cfg, executor) or publishing):
             return "", None
         for name in dict.fromkeys(managers + policy.names(self.cfg, "stand_in")):
             if name == executor or not self.ok(name):
                 continue
             in_work = self.cfg["backends"].get(name, {}).get("type") == "command"
+            if publishing and not in_work:
+                continue  # a text-only reviewer cannot inspect the committed tree
             try:
                 reply = self.call(name, tid, kind, prompt, system,
                                   cwd=str(work) if in_work else None)
@@ -536,13 +595,20 @@ class Night:
             side.write_text(f"{mark}\n{plan}")
         return plan
 
-    def _agent_review(self, task, executor, work, answer, check, crit) -> tuple[str, str | None]:
+    def _agent_review(self, task, executor, work, answer, check, crit, candidate=None) -> tuple[str, str | None]:
         """The manager reads work whose check passed. Returns its reply and its name."""
-        if not policy.names(self.cfg, "agent_review") or not policy.is_local_agent(self.cfg, executor):
+        if not self._app_push(task) and (not policy.names(self.cfg, "agent_review")
+                                         or not policy.is_local_agent(self.cfg, executor)):
             return "", None
         done_when = f"\n\nDone when:\n{crit}" if crit else ""
         prompt = (f"Task:\n{self._brief(task)}{done_when}\n\nThe end of the agent's reply:\n"
                   f"{answer.strip()[-3000:]}\n\nIts check, as night-elves ran it:\n{check}")
+        if candidate:
+            folder, oid = candidate
+            prompt += (f"\n\nInspect {oid} in {folder!r} for {task['push_target']}. "
+                       "Review the full outgoing history and tree, including changes "
+                       "to workflows, for correctness, secrets and unintended files. The host will "
+                       "publish it only after PASS. Reject any unexpected changes.")
         db.update(self.conn, task["id"], status="review")
         review, name = self._manage("agent_review", executor, task, "review", prompt,
                                     AGENT_REVIEW_SYS, work)

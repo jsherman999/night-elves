@@ -306,6 +306,7 @@ owner = ""                   # default for "my repos". Explicit owners and URLs 
 inventory_command = ""       # optional public listing hint for agents, never run by the host
 
 [push]
+github_app = false           # set one owner below, github.owner and web.public_url, then visit /github
 owners = []                  # allowed GitHub owners. Each push also needs --push-to owner/repo@branch
 
 [web]

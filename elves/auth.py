@@ -122,7 +122,14 @@ def checks(cfg, now=None):
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             yield True, "Claude credentials could not be checked. Run elf auth on the worker."
     owner = cfg["github"]["owner"]
-    if owner and cfg["github"].get("check_host_login"):
+    if cfg["push"].get("github_app"):
+        from . import github_app
+        try:
+            github_app.installation(cfg)
+            yield False, f"GitHub App installation verified for {owner}."
+        except github_app.AppError as exc:
+            yield True, f"GitHub App for {owner}. {exc} See {cfg['web']['public_url'].rstrip('/')}/github."
+    elif owner and cfg["github"].get("check_host_login"):
         try:
             p = _run(["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
                      dict(os.environ, GH_PROMPT_DISABLED="1"))

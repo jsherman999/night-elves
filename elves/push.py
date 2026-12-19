@@ -25,9 +25,9 @@ NOTE = ("The owner authorized one GitHub push to {target} (owner/repo@branch). "
         "--separate-git-dir=<folder>.gitdir https://github.com/OWNER/REPO.git <folder>` "
         "with the approved owner and repo (the sandbox blocks writes under a "
         "`.git` folder, so a plain clone fails), commit your changes in that "
-        "clone on the authorized branch, "
+        "full clone on the authorized branch, leave the clone clean, "
         "and put a line `PUSH: <clone folder> <branch>` just before the STATUS line. Once your "
-        "check passes, night-elves pushes that branch to the clone's GitHub origin from outside "
+        "check and required review pass, the host publishes that commit to GitHub from outside "
         "the sandbox. The push is never forced, so build on the remote branch, not beside it.")
 GIT_TIMEOUT = 600
 DEST = "https://github.com/{owner}/{name}.git"  # where a push goes (tests point it elsewhere)
@@ -135,6 +135,8 @@ def _one(cfg, work: Path, folder: str, branch: str, env: dict, target: str) -> s
 
 def run(cfg, work: Path, target: str | None, answer: str, env: dict) -> str:
     """Push what the agent asked for. Returns a Markdown note for the result ("" if none)."""
+    if target and cfg["push"].get("github_app"):
+        raise ValueError("GitHub App publishing requires the reviewed snapshot.")
     reqs = requests(answer)
     if not reqs:
         return ("The task asked for a push, but the agent's reply had no PUSH line, so nothing "

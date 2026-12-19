@@ -337,8 +337,11 @@ FAILURES = (
      "A failed login costs no attempt or run slot. Check elf auth on the worker Mac. "
      "When enabled, eligible jobs can use one reviewed local retry per night."),
     ("An agent reports a blocked push without an authorized target",
-     "The task stops and keeps its files. Use a read-only task or authorize one "
-     "owner/repo@branch for a push."),
+     "The task stops and keeps its files. On the signed-in site, choose one "
+     "owner/repo@branch and use Save and queue with push when App publishing is enabled."),
+    ("A reviewed GitHub App push fails",
+     "Check installation access and branch rules. Retry push only republishes the saved "
+     "commit without calling the coding agent again. The host verifies the remote branch."),
     ("No backend can take the task now",
      "It stays queued: outside a backend's hours, out of its runs for the night, or tonight's "
      "API allowance is spent. Nothing is lost and no attempt is counted."),

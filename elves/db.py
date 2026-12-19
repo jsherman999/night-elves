@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   files TEXT,                                -- JSON [{name, kind, size}] in attachments/<id>/
   criteria TEXT,                             -- "done when": what the result must satisfy
   push_target TEXT,                          -- explicit GitHub owner/repo@branch, agent only
+  publish_target TEXT,                       -- consumed destination of a reviewed commit
+  publish_oid TEXT,
+  publish_stage TEXT,                        -- private host snapshot name
+  publish_state TEXT,                        -- sending, failed, retry, verified
   pending_review TEXT,                       -- checked agent reply awaiting a manager
   session TEXT,                              -- "<backend> <id>" of the agent session to resume
   needs TEXT,                                -- auto tier: agent | web | answer, decided once
@@ -67,6 +71,8 @@ def connect(path: str) -> sqlite3.Connection:
     for col, kind in (("run_after", "TEXT"), ("images", "TEXT"), ("files", "TEXT"),
                       ("criteria", "TEXT"), ("session", "TEXT"),  # before 0.2/0.4/0.5/0.7
                       ("push_target", "TEXT"), ("pending_review", "TEXT"),
+                      ("publish_target", "TEXT"), ("publish_oid", "TEXT"),
+                      ("publish_stage", "TEXT"), ("publish_state", "TEXT"),
                       ("needs", "TEXT"), ("secs", "REAL"),
                       ("archived", "INTEGER NOT NULL DEFAULT 0"), ("budget_from", "TEXT"),
                       ("timeouts", "INTEGER NOT NULL DEFAULT 0")):  # agent time limits
@@ -142,6 +148,7 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         fields["criteria"] = (fields["criteria"] or "").strip() or None
     if {"prompt", "tier", "criteria", "push_target"} & fields.keys():
         fields["pending_review"] = None
+        fields.update(publish_target=None, publish_oid=None, publish_stage=None, publish_state=None)
     if "push_target" in fields:
         fields["push_target"] = push.validate(fields["push_target"], fields.get("tier", t["tier"]))
     elif {"prompt", "criteria", "tier"} & fields.keys():
@@ -158,6 +165,9 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         status = get(conn, task_id)["status"]
         verb = "running" if status in ACTIVE else status
         raise ValueError(f"#{task_id} is {verb}, so it can't be changed now")
+    if t["publish_stage"] and "publish_stage" in fields:
+        from . import publish
+        publish.discard(t["publish_stage"])
 
 def cancel(conn, task_id: int) -> None:
     change(conn, task_id, ("queued", "failed"), status="cancelled")
@@ -166,6 +176,17 @@ def requeue(conn, task_id: int) -> None:
     """Back into the queue with fresh attempts: for failed, cancelled or finished tasks."""
     change(conn, task_id, ("failed", "cancelled", "done"), status="queued", attempts=0, timeouts=0,
            last_error=None, archived=0, budget_from=iso(), push_target=None)
+
+def retry_publish(conn, task_id, target, oid):
+    """An explicit reauthorization of one already reviewed snapshot, never a new coding turn."""
+    cur = conn.execute(
+        "UPDATE tasks SET status='queued', publish_state='retry', updated_at=?, run_after=?, "
+        "last_error=NULL, archived=0 WHERE id=? AND status='failed' AND publish_state='failed' "
+        "AND publish_target=? AND publish_oid=? AND publish_stage IS NOT NULL AND push_target IS NULL",
+        (iso(), iso(), task_id, target, oid))
+    conn.commit()
+    if cur.rowcount != 1:
+        raise ValueError("This publication changed. Refresh the task before retrying.")
 
 def archive(conn, task_id: int, on: bool = True) -> None:
     """Take a finished, failed or cancelled task off the recent list (or put it back). Its row,
@@ -228,7 +249,8 @@ def claim(conn, task_id: int, status: str, expected=None) -> bool:
     """Start work on a task, unless it was cancelled or edited away since it was picked."""
     guard, values = "", []
     if expected is not None:
-        for col in ("prompt", "criteria", "tier", "priority", "run_after", "push_target"):
+        for col in ("prompt", "criteria", "tier", "priority", "run_after", "push_target",
+                    "publish_state", "publish_target", "publish_oid"):
             guard += f" AND {col} IS ?"
             values.append(expected[col])
     cur = conn.execute("UPDATE tasks SET status=?, updated_at=? WHERE id=? AND status='queued'" + guard,
@@ -262,6 +284,9 @@ def list_tasks(conn, status=None, limit=50, archived=None):
 
 def requeue_stale(conn) -> int:
     """Tasks left mid-flight by a crashed run go back to the queue."""
+    conn.execute("UPDATE tasks SET status='failed', publish_state='failed', updated_at=?, "
+                 "last_error='Publishing was interrupted. Retry the reviewed commit to verify GitHub.' "
+                 "WHERE publish_state='sending'", (iso(),))
     cur = conn.execute("UPDATE tasks SET status='queued', updated_at=? "
                        "WHERE status IN ('planning','running','review')", (iso(),))
     conn.commit()

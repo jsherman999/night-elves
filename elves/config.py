@@ -40,7 +40,7 @@ DEFAULTS = {
               "classifier": "",  # sizes up auto tasks (agent, web or answer); "" = local, "off"
               "guide": ""},  # writes a task's Guide / fix; "" = frontier_sub, else frontier_api
     "github": {"owner": "", "inventory_command": ""},  # read context only, never grants writes
-    "push": {"owners": []},  # GitHub owners an agent's PUSH may go to; [] = no pushes
+    "push": {"owners": [], "github_app": False},
     "backends": {},
     "web": {"host": "127.0.0.1", "port": 8377, "token_env": "ELVES_TOKEN", "sms_allow": [],
             "max_upload_mb": 2048,  # one task's files, sent through the web intake
@@ -110,6 +110,11 @@ def load(path: str | None = None) -> dict:
         raise ValueError("github.owner must be a GitHub login, without @ or a repository name")
     if not isinstance(cfg["github"]["inventory_command"], str):
         raise ValueError("github.inventory_command must be a string")
+    if not isinstance(cfg["push"]["github_app"], bool):
+        raise ValueError("push.github_app must be true or false")
+    if cfg["push"]["github_app"]:
+        from . import github_app
+        github_app.manifest(cfg)  # validate the allowed account and HTTPS callback
     day = cfg["budget"]["cycle_day"]
     if not 1 <= day <= 28:
         raise ValueError("budget.cycle_day must be between 1 and 28")

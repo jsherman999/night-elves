@@ -316,6 +316,7 @@ def gather(cfg: dict, conn, now: datetime | None = None, ping=True) -> dict:
     return {
         "now": now, "state": state, "names": names, "by": by, "days": days, "daily": daily,
         "backends": backends, "counts": counts, "finished": finished,
+        "github": cfg["web"].get("public_url", "").rstrip("/") + "/github" if cfg["push"].get("github_app") else "",
         "active": [t for t in tasks if t["status"] in db.ACTIVE] or conn.execute(
             "SELECT * FROM tasks WHERE status IN ('planning','running','review')").fetchall(),
         "tasks": tasks, "usage": db.usage(conn, [t["id"] for t in tasks]), "runs": runs,
@@ -484,8 +485,10 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
     def tile(k, v, dlg):
         click = f" click' data-open={dlg} role=button tabindex=0 aria-haspopup=dialog" if dlg else "'"
         return f"<div class='tile{click}><div class=k>{e(k)}</div>{v}</div>"
-    access = ('<span class=access>LAN · Full control</span>' if links and not sign_out
+    access = ('<span class=access>LAN · Full control except GitHub publishing</span>' if links and not sign_out
               else '<span>Read only</span>' if not links else '')
+    if links and d.get("github"):
+        access += f'<a href="{e(d["github"])}">GitHub publishing</a>'
     body = ['<div class=heading><h1>Dashboard</h1><div class=bar>', access,
             f"<span>Updated {now:%a %b} {now.day}, {now:%H:%M:%S}</span></div></div>",
             "<div class=tiles>" + "".join(tile(*t) for t in tiles) + "</div>"]
@@ -579,6 +582,9 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
         tries = (f"{t['attempts']}" if t["attempts"] else "") + (f" +{t['timeouts']} timed out"
                                                                  if t["timeouts"] else "")
         err = f"<div class=err>{e((t['last_error'] or '')[:160])}</div>" if t["last_error"] else ""
+        if t["publish_state"]:
+            err += (f"<div>GitHub {e(t['publish_state'])} · {e(t['publish_target'])} "
+                    f"· <code>{e(t['publish_oid'][:10])}</code></div>")
         rows.append(f"<tr><td>{task_ref(t['id'])}</td><td><span class='pill {e(t['status'])}'>{e(t['status'])}"
                     f"</span></td><td>{e(t['tier'])}</td><td>{e(t['backend'] or '-')}</td>"
                     f"<td>{pages.local(t['updated_at']):%a %H:%M}</td><td class=n>{e(tries or '-')}</td>"
@@ -630,6 +636,8 @@ def to_json(d: dict) -> str:
         "as_of": d["now"].isoformat(timespec="seconds"), "running": d["running"],
         "active": [{"id": t["id"], "status": t["status"], "backend": t["backend"]} for t in d["active"]],
         "queue": d["counts"], "finished_today": d["finished"],
+        "publications": [{"id": t["id"], "target": t["publish_target"], "oid": t["publish_oid"],
+                          "state": t["publish_state"]} for t in d["tasks"] if t["publish_state"]],
         "budget": {"mode": st.mode, "cycle_spent": st.spent, "credit": st.credit,
                    "days_left": st.days_left, "today_spent": st.tonight_spent,
                    "today_allowance": st.tonight_allowance},

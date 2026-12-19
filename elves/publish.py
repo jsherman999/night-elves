@@ -1,0 +1,172 @@
+"""Publish one independently reviewed commit. No GitHub credentials in the workspace."""
+from __future__ import annotations
+import base64, os, re, shlex, shutil, stat, subprocess, tempfile
+from pathlib import Path
+from . import github_app, push, verify
+
+class PublishError(ValueError):
+    """A publish failure safe for the web UI."""
+
+OID = re.compile("[0-9a-f]{40}")
+STAGE = re.compile(r"review-[a-z0-9_]+")
+REPO = re.compile(r"(?<![\w./@-])(?:(?:https://)?github\.com/|git@github\.com:)?"
+                  r"([A-Za-z0-9-]+)/([A-Za-z0-9_][A-Za-z0-9._-]*)", re.I)
+
+
+def destination(cfg, target):
+    target = push.validate(target, "agent")
+    if not target:
+        raise PublishError("Choose a repository and branch.")
+    repo, branch = target.split("@")
+    owner, name = repo.split("/")
+    if owner.lower() != github_app.owner(cfg).lower():
+        raise PublishError("The destination must belong to the configured GitHub account.")
+    return name, branch
+
+
+def suggest(cfg, prompt):
+    """Return a suggestion, never an authorization. No guess between multiple sources."""
+    login = github_app.owner(cfg)
+    matches = {repo.rstrip(".").removesuffix(".git") for owner, repo in REPO.findall(prompt)
+               if owner.lower() == login.lower()}
+    if len(matches) != 1:
+        raise PublishError("Enter the exact owner/repository@branch when there is no unique repository.")
+    name = matches.pop()
+    destination(cfg, f"{login}/{name}@main")
+    # Only query the configured GitHub account. Do not publish or store anything.
+    token = github_app.token(cfg, name, metadata_only=True) if github_app.path().exists() else None
+    result = github_app.api(f"/repos/{login}/{name}", token)
+    if result.get("full_name", "").lower() != f"{login}/{name}".lower():
+        raise PublishError("GitHub could not confirm this repository.")
+    target = f"{result['full_name']}@{result.get('default_branch') or ''}"
+    destination(cfg, target)
+    return target
+
+
+def _inspect(cfg, root, folder, env):
+    repo = (root / folder).resolve()
+    if repo != root and root not in repo.parents:
+        return None
+    config = push._config(repo, root)
+    if config is None or config.is_symlink() or not config.is_file():
+        return None
+    # Only sandboxed Git may read the agent's repository, hooks or configuration.
+    cmd = ("cd " + shlex.quote(str(repo)) + " && "
+           "git config --local --no-includes --get-all remote.origin.url && "
+           "git symbolic-ref --short HEAD && git rev-parse --verify HEAD && "
+           "git -c core.fsmonitor=false status --porcelain --untracked-files=normal")
+    code, out = verify.run_check(cmd, root, env, 60, verify.secrets(cfg))
+    lines = out.strip().splitlines()
+    if code or len(lines) != 3 or not OID.fullmatch(lines[2]):
+        return None
+    origin = push.GITHUB.fullmatch(lines[0])
+    if not origin:
+        return None
+    return (f"{origin[1]}/{origin[2]}".lower(), lines[1], lines[2])
+
+
+def candidate(cfg, work, target, answer, env):
+    """Identify a single clean clone and pin the commit before checks and review."""
+    _, branch = destination(cfg, target)
+    requests = push.requests(answer)
+    if len(requests) > 1 or (requests and requests[0][1] != branch):
+        raise PublishError("Expected a single PUSH line for the approved branch.")
+    root = work.resolve()
+    folders = [requests[0][0]] if requests else [
+        p.name for p in root.iterdir() if not p.is_symlink() and (p / ".git").exists()]
+    if len(folders) > 32:
+        raise PublishError("Specify the approved clone in one PUSH line.")
+    matches = []
+    for folder in folders:
+        found = _inspect(cfg, root, folder, env)
+        if found and found[:2] == (target.split("@")[0].lower(), branch):
+            matches.append((folder, found[2]))
+    if len(matches) != 1:
+        raise PublishError("Commit all changes in one clean clone on the approved branch. "
+                           "Include PUSH: <clone folder> <branch> in the final reply.")
+    return matches[0]
+
+
+def store():
+    return github_app.path().parent / "publish"
+
+
+def discard(saved):
+    if saved and STAGE.fullmatch(saved):
+        shutil.rmtree(store() / saved, ignore_errors=True)
+
+
+def _git(repo, *args, token=None):
+    # No user helpers, url rewrites, inherited headers, askpass, hooks or redirects.
+    env = {"PATH": "/opt/homebrew/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+           "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ALLOW_PROTOCOL": "https" if token else "file"}
+    flags = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+             "-c", "transfer.fsckObjects=true", "-c", "http.followRedirects=false",
+             "-c", "credential.helper="]
+    if token:
+        auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
+        env["ELVES_HTTP_AUTH"] = "Authorization: Basic " + auth
+        flags.append("--config-env=http.https://github.com/.extraHeader=ELVES_HTTP_AUTH")
+    return subprocess.run(["git", *flags, *args], cwd=repo, env=env, capture_output=True,
+                          stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=push.GIT_TIMEOUT)
+
+
+def freeze(cfg, work, target, answer, env, checked):
+    """Import a bundle into a private bare repository. Never reuse mutable task files on retry."""
+    if candidate(cfg, work, target, answer, env) != checked:
+        raise PublishError("The clone changed during checks or review. Review the new commit.")
+    folder, oid = checked
+    _, branch = destination(cfg, target)
+    ref = "refs/heads/" + branch
+    root = work.resolve()
+    store().mkdir(parents=True, mode=0o700, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix="review-", dir=store()))
+    try:
+        with tempfile.TemporaryDirectory(dir=root, prefix=".publish-") as tmp:
+            bundle = Path(tmp) / "review.bundle"
+            cmd = shlex.join(["git", "-C", str(root / folder), "bundle", "create", str(bundle), ref])
+            code, _ = verify.run_check(cmd, root, env, push.GIT_TIMEOUT, verify.secrets(cfg))
+            if code or bundle.is_symlink() or not bundle.is_file():
+                raise PublishError("Cannot bundle the reviewed branch. Use a full clone.")
+            # Copy only a regular bundle file into trusted storage before invoking host Git.
+            fd = os.open(bundle, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as src, (stage / "review.bundle").open("xb") as out:
+                if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                    raise PublishError("Invalid Git bundle.")
+                shutil.copyfileobj(src, out)
+        if (_git(stage, "init", "-q", "--bare", "--template=").returncode or
+                _git(stage, "fetch", "-q", "--no-tags", str(stage / "review.bundle"),
+                     ref + ":refs/heads/reviewed").returncode):
+            raise PublishError("Cannot import the reviewed commit. Use a full clone with its history.")
+        (stage / "review.bundle").unlink()
+        if _git(stage, "rev-parse", "refs/heads/reviewed^{commit}").stdout.strip() != oid:
+            raise PublishError("The bundled commit differs from the reviewed commit.")
+        return stage.name
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def send(cfg, target, oid, saved):
+    if not cfg["push"].get("github_app"):
+        raise PublishError("GitHub App publishing is disabled.")
+    name, branch = destination(cfg, target)
+    if not OID.fullmatch(oid or "") or not STAGE.fullmatch(saved or ""):
+        raise PublishError("Invalid reviewed commit record.")
+    stage = store() / saved
+    if (stage.is_symlink() or not stage.is_dir() or
+            _git(stage, "rev-parse", "refs/heads/reviewed^{commit}").stdout.strip() != oid):
+        raise PublishError("The saved commit is missing or changed. A new review is required.")
+    url = push.DEST.format(owner=github_app.owner(cfg), name=name)
+    ref = "refs/heads/" + branch
+    token = github_app.token(cfg, name)
+    sent = _git(stage, "push", "--porcelain", url, oid + ":" + ref, token=token)
+    # Always check the server, including an earlier success followed by a lost acknowledgement.
+    head = _git(stage, "ls-remote", "--refs", url, ref, token=token)
+    if head.returncode or head.stdout.strip() != oid + "\t" + ref:
+        if sent.returncode:
+            raise PublishError("GitHub rejected the push or could not be reached. Check App access, "
+                               "branch rules and remote history. No force push was attempted.")
+        raise PublishError("Could not verify the reviewed commit on GitHub. Retry to confirm the branch.")
+    return f"Pushed and verified {target} at {oid}."
