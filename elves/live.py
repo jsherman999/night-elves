@@ -51,6 +51,7 @@ GAME = {
 
 def redact(text):
     """Remove known authentication material before it can enter a session log."""
+    text = re.sub(r"/research/[a-zA-Z0-9_-]{32}", "/research/[redacted]", text)
     for name, value in os.environ.items():
         if len(value) >= 8 and name.upper().endswith(("_KEY", "_SECRET", "_TOKEN", "_PASSWORD")):
             text = text.replace(value, "[redacted]")
@@ -173,6 +174,7 @@ class Stream:
     said and the commands it ran; anything else is kept as it is."""
     def __init__(self, cfg: dict, tid: int, kind: str = "text"):
         self.cfg, self.tid, self.kind = cfg, tid, kind
+        self.network = None
         self.rest = ""
         self.said: list[str] = []  # Command Code streams its words as deltas
 
@@ -214,6 +216,12 @@ class Stream:
                 return _clip(part["text"].strip())
             if typ in ("tool_use", "tool") or part.get("type") == "tool":
                 state = part.get("state") or {}
+                if self.network is not None:
+                    before = self.network.count
+                    self.network.observe(part.get("tool"), state)
+                    if before == 0 and self.network.count:
+                        event(self.cfg, self.tid, "Sandbox blocked a direct connection. "
+                              "Three denials without a successful web request stop this attempt.")
                 inp = state.get("input") or {}
                 what = inp.get("command") or inp.get("filePath") or inp.get("path") or inp.get(
                     "pattern") or inp.get("url") or ""

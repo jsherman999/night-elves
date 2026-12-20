@@ -32,6 +32,11 @@ check_timeout = 600          # seconds an agent's CHECK command may run when nig
 max_timeouts = 4             # agent runs a task may lose to the backend's timeout (each continues
                              # the last) before it is marked failed
 
+[agent_web]
+# A short-lived, read-only public search and page reader for OpenCode coding turns.
+enabled = true
+search_url = "http://127.0.0.1:8888"  # local SearXNG JSON, loopback only
+
 [backends.nano]
 service_name = "Mistral 5 Nano"
 type = "openai_compat"

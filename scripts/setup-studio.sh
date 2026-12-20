@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 for arg in "$@"; do
   case "$arg" in
-    --launchd|--smoke) ;;
-    *) echo 'Usage: scripts/setup-studio.sh [--smoke] [--launchd]' >&2; exit 2 ;;
+    --launchd|--smoke|--agent-web) ;;
+    *) echo 'Usage: scripts/setup-studio.sh [--smoke] [--launchd] [--agent-web]' >&2; exit 2 ;;
   esac
 done
 command -v uv >/dev/null && opencode --version | grep -q 'v2\.' || {

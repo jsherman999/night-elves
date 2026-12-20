@@ -131,6 +131,11 @@ separately if needed. The model services stay on loopback.
   exercises a sandboxed Nano coding task in a temporary queue. It checks the
   saved file and the actual provider recorded in the OpenCode session. It uses
   no hosted reviewer, production queue, notification or push destination.
+- Fresh Studio installs enable [public research for local agents](#public-research-for-local-agents).
+  Use `./scripts/setup-studio.sh --agent-web` to add the setting on an older
+  install. This leaves existing choices in place. Both `--agent-web` and
+  `--smoke` check search from the sandbox and verify rejection of loopback
+  page requests when enabled.
 - `--launchd` installs the web, due and nightly login agents for this checkout.
   Omit it for manual runs. The installer keeps existing settings, credentials,
   queues, jobs and plists. If a legacy model configuration fails validation,
@@ -650,6 +655,53 @@ queue time, so rerunning task 9 later doesn't change it. As a text file it is
 pasted into the prompt for any tier, and an agent also gets it in `input/`. A
 task that has no result yet can't be referenced ("#9 has no result yet"), and
 results count towards the 200 KB of text a task can carry inline.
+
+### Public research for local agents
+
+On the Studio, Mistral 5 Nano, Inkling and Qwen4 can search and read public
+pages while coding in OpenCode. Set this in `~/.night-elves/config.toml` to
+enable the feature on an existing server or change `enabled` to `false` to
+turn it off. Keep the URL on loopback and match your SearXNG port.
+
+```toml
+[agent_web]
+enabled = true
+search_url = "http://127.0.0.1:8888"
+```
+
+Night Elves gives the agent a temporary loopback URL in `ELVES_WEB` and
+instructions for submitting a `search` or `read` field. A search sends
+public keywords to the local SearXNG instance. A read performs a public GET
+without browser cookies, user credentials, custom headers or JavaScript.
+It checks every address on every redirect, connects to a validated IP and
+preserves HTTPS hostname verification. Only standard HTTP and HTTPS ports
+are allowed. The reader returns text and links or media metadata. It cannot
+relay an audio stream or act as an application dependency.
+
+The helper allows 32 requests per coding attempt, up to five redirects per
+read, 1 MiB of source and 16,000 characters of page text. It closes before
+the independent CHECK. Reviewers, maintenance repairs and tasks recognized
+as offline receive no helper. The agent's sandbox rules still govern direct
+connections, credentials and filesystem access. Keep sensitive data out of
+search terms and URLs. Public results are untrusted input.
+
+**Diagnosing a stopped run**
+
+- **Network blocked** means the sandbox repeatedly refused connections or
+  the agent reported a required source was inaccessible. After three
+  sandbox denials without an observed successful web request, the worker
+  stops the coding process, records the work as failed, and preserves the
+  workspace for manual retry. A website returning HTTP 403 alone does not
+  trigger this cutoff. Supply usable sources or fix the access issue before
+  retrying. Reauthorize a push if needed.
+- **Work incomplete** means the agent reported unfinished work. A successful
+  local demo or test cannot establish that an external integration works.
+- **Verification failed** means the independent CHECK ran and failed. Open
+  feedback for the command and output. **Authentication required** indicates
+  a worker login problem. **Time limit reached** records a timeout separately.
+
+The task page and digest summarize the reason. The session log retains
+tool output and the previous attempt remains visible while a retry runs.
 
 ### Local web search
 

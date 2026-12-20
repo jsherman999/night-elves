@@ -5,7 +5,7 @@ from datetime import datetime
 from html import escape as e
 from pathlib import Path
 from urllib.parse import quote
-from . import artifacts, attachments, db, md
+from . import artifacts, attachments, db, diagnostics, md
 
 CSS = Path(__file__).with_name("ui.css").read_text(encoding="utf-8")
 JS = Path(__file__).with_name("ui.js").read_text(encoding="utf-8")
@@ -586,8 +586,10 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
                 reason += " A retry is in progress."
             body = f'{reason} <a href=#feedback>Read feedback</a>'
         else:
-            label = "Previous attempt" if previous else "Last error"
-            body = f"<strong>{label}</strong> {e(error)}"
+            label, summary = diagnostics.display(error)
+            if previous:
+                label = "Previous attempt" if label == "Last error" else "Previous attempt · " + label
+            body = f"<strong>{label}</strong> {e(summary)}"
         head += f"<p class={'msg' if previous else 'alert'}>{body}</p>"
 
     # Keep previously submitted data and editable fields in one place.

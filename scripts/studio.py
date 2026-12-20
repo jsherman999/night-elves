@@ -8,9 +8,10 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
+import tomllib
 from urllib.request import urlopen
 
-from elves import backends, config, db, dispatcher
+from elves import agentweb, backends, config, db, dispatcher
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
@@ -69,6 +70,41 @@ def check(cfg):
         print("Verified", model, base)
 
 
+def enable_agent_web():
+    """Opt in a pre-existing installation without replacing local preferences."""
+    file = STATE / "config.toml"
+    current = tomllib.loads(file.read_text())
+    if "agent_web" in current:
+        if current["agent_web"].get("enabled") is not True:
+            raise SystemExit("Existing [agent_web] is disabled. Set enabled = true to opt in.")
+        return
+    with file.open("a") as f:
+        f.write('\n\n[agent_web]\nenabled = true\nsearch_url = "http://127.0.0.1:8888"\n')
+    print("Enabled public research for local coding agents.")
+
+
+def check_agent_web(cfg):
+    """Prove that the sandbox can query the temporary service, including on upgrades."""
+    if not cfg["agent_web"]["enabled"]:
+        print("Public agent research disabled. Use --agent-web to enable on an older install.")
+        return
+    argv = cfg["backends"]["nano_agent"]["argv"]
+    if "srt" not in Path(argv[0]).name or "--" not in argv:
+        raise SystemExit("Expected the Studio sandbox command for nano_agent.")
+    sandbox = [os.path.expanduser(a) for a in argv[:argv.index("--")+1]]
+    with tempfile.TemporaryDirectory(prefix="elf-search-") as work, \
+            agentweb.serve(cfg["agent_web"]["search_url"], print) as url:
+        env = dict(backends.environ({}, work), ELVES_WEB=url)
+        for form, expect in (("search=public weather forecast", "Untrusted public data."),
+                             ("read=http://127.0.0.1/", "Only public internet addresses")):
+            result = subprocess.run([*sandbox, "/usr/bin/curl", "-q", "-sS", "--max-time", "18",
+                                     "--data-urlencode", form, url], cwd=work, env=env,
+                                    capture_output=True, text=True, timeout=25)
+            if result.returncode or expect not in result.stdout or "No search results." in result.stdout:
+                raise SystemExit("Public research smoke check failed. Check SearXNG JSON and the sandbox.")
+    print("Verified agent search and rejection of nonpublic destinations.")
+
+
 def smoke(cfg):
     """Use the installed worker with isolated paths and no hosted backends or push targets."""
     with tempfile.TemporaryDirectory(prefix="night-elves-test-") as tmp:
@@ -125,11 +161,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--launchd", action="store_true")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--agent-web", action="store_true", help="enable sandboxed agent research on upgrade")
     args = parser.parse_args()
     os.umask(0o077)
     install_files()
+    if args.agent_web:
+        enable_agent_web()
     cfg = config.load(str(STATE / "config.toml"))
     check(cfg)
+    if args.agent_web or args.smoke:
+        check_agent_web(cfg)
     if args.smoke:
         smoke(cfg)
     if args.launchd:

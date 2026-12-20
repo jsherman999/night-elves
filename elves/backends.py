@@ -2,7 +2,7 @@
 from __future__ import annotations
 import base64, json, os, signal, subprocess, time, urllib.request
 from dataclasses import dataclass
-from . import auth
+from . import auth, diagnostics, verify
 
 class BackendError(RuntimeError):
     pass
@@ -19,6 +19,12 @@ class SpentError(BackendError):
 
 class LoginRequired(SpentError):
     """The CLI cannot start work until its owner signs in again."""
+
+class NetworkBlocked(SpentError):
+    """A required source is inaccessible. Repeating the same attempt cannot fix policy."""
+
+class Incomplete(SpentError):
+    """The worker explicitly reported incomplete work even though the CLI also failed."""
 
 class TimedOut(SpentError):
     """A command that was stopped at its time limit. It was working, not broken: result holds
@@ -228,7 +234,7 @@ class Command:
     It runs in its own process group, so a timeout also kills anything it started."""
     def __init__(self, name, c):
         self.name, self.c = name, c
-    def run(self, prompt, system=None, cwd=None, args=(), deadline=None, live=None) -> Result:
+    def run(self, prompt, system=None, cwd=None, args=(), deadline=None, live=None, research_url=None) -> Result:
         """args: extra arguments put after argv, such as a session id. live: called with
         each new piece of stdout (and stderr) as it arrives, every LIVE_POLL seconds, so a
         task's page can follow the run (see live.Stream)."""
@@ -241,6 +247,8 @@ class Command:
         except (OSError, ValueError) as e:
             raise LoginRequired(f"{self.name}: check the worker's Claude token with elf auth.",
                                 Result("")) from e
+        if research_url:
+            env["ELVES_WEB"] = research_url
         if cwd:
             env["PWD"] = os.path.realpath(cwd)  # OpenCode uses PWD to locate its project
         limit = self.c.get("timeout", 1800)
@@ -260,6 +268,7 @@ class Command:
             raise BackendError(f"{self.name}: {e}") from e
         reason = f"timed out after {limit:g} s"
         pending = None if as_arg else full
+        watch = getattr(live, "network", None)
         shown = {"out": 0, "err": 0}  # bytes of each already passed to live
         def feed(out, err):
             if live is None:
@@ -290,6 +299,8 @@ class Command:
                     pending = None  # communicate retains unconsumed input across polls
                     now = time.monotonic()
                     feed(partial.stdout, partial.stderr)
+                    if watch and watch.stop:
+                        raise
                     if now >= started + limit or (not stall and live is None):
                         raise
                     if not stall:
@@ -325,14 +336,18 @@ class Command:
                     continue
             if isinstance(out, bytes):
                 out = out.decode(errors="replace")
-            raise TimedOut(f"{self.name}: {reason}",
-                           parse_output(self.c.get("output", "text"), out)) from e
+            res = parse_output(self.c.get("output", "text"), out)
+            if watch and watch.stop:
+                raise NetworkBlocked(watch.reason(), res) from e
+            raise TimedOut(f"{self.name}: {reason}", res) from e
         try:  # a server an agent forgot to stop would hold its port when the check runs
             os.killpg(p.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
         kind = self.c.get("output", "text")
         res = parse_output(kind, out)
+        if watch and watch.stop:
+            raise NetworkBlocked(watch.reason(), res)
         if p.returncode or res.error:
             # Claude prints unrelated sandbox notices on stderr even when its JSON result
             # on stdout explains the failure. Prefer the structured diagnostic.
@@ -350,6 +365,10 @@ class Command:
                                         "claude setup-token and elf auth --install-claude.", Result(""))
                 raise LoginRequired(f"{self.name}: Claude login required. Run `claude auth login` "
                                     "on the worker Mac or install a setup token.", Result(""))
+            if cwd and kind == "opencode-json" and verify.contract(res.text)[0] == "INCOMPLETE":
+                if blocked := diagnostics.blocked_reason(res.text):
+                    raise NetworkBlocked(blocked, res)
+                raise Incomplete(diagnostics.incomplete(res.text), res)
             prefix = f"exit {p.returncode}: " if p.returncode else ""
             raise SpentError(f"{self.name}: {prefix}{(detail or out.strip())[-500:]}", res)
         return res
@@ -491,7 +510,7 @@ def environ(c: dict, cwd: str | None) -> dict:
         if "{cwd}" not in v or cwd:
             env[k] = os.path.expanduser(v.replace("{cwd}", cwd or ""))
     # Even env_unset=[] must not pass the worker's OAuth secrets to a check or local model.
-    for name in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "ANTHROPIC_AUTH_TOKEN"):
+    for name in ("ELVES_WEB", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "ANTHROPIC_AUTH_TOKEN"):
         env.pop(name, None)
     return env
 

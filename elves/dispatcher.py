@@ -1,9 +1,9 @@
 """The nightly run: drain the queue through plan -> execute -> review."""
 from __future__ import annotations
-import hashlib, os, re, subprocess, time, uuid
+import contextlib, hashlib, os, re, subprocess, time, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from . import attachments, backends, db, github_app, live, policy, publish, push, releases, repairs, research, soak, verify, webtools
+from . import agentweb, diagnostics, attachments, backends, db, github_app, live, policy, publish, push, releases, repairs, research, soak, verify, webtools
 from .backends import BackendError, CeilingError, LoginRequired, SpentError, TimedOut
 
 PLAN_SYS = ("You are planning work that a smaller model will carry out. Do not do the task. "
@@ -130,7 +130,7 @@ def outage(kind: str, e: BackendError) -> bool:
     """Whether an error says the backend itself may be in trouble. A command that ran out of
     time, or that worked for a while (it used tokens) and then failed, was up: that is the
     task's trouble, and must not take the backend away from the tasks behind it."""
-    if isinstance(e, TimedOut):
+    if isinstance(e, (TimedOut, backends.NetworkBlocked, backends.Incomplete)):
         return False
     return not (kind == "command" and isinstance(e, SpentError)
                 and (e.result.tokens_in or e.result.tokens_out))
@@ -213,7 +213,7 @@ class Night:
             name, self.cfg, self.conn, state, self.period_start, self.now(), self.down,
             override_hours=bool(task is not None and task["override_hours"]))
 
-    def call(self, name, task_id, role, prompt, system, cwd=None, files=(), args=()):
+    def call(self, name, task_id, role, prompt, system, cwd=None, files=(), args=(), public_web=False):
         kw = {k: v for k, v in (("cwd", cwd), ("files", files), ("args", args)) if v}
         if cwd and role == "execute" and isinstance(self.backends[name], backends.Command):
             kw["deadline"] = self.deadline
@@ -228,6 +228,8 @@ class Night:
         if isinstance(self.backends[name], backends.Command):
             stream = live.Stream(self.cfg, task_id, self.cfg["backends"].get(name, {}).get("output", "text"))
             kw["live"] = stream
+            if role == "execute" and cwd and stream.kind == "opencode-json":
+                stream.network = diagnostics.NetworkWatch()
         live.event(self.cfg, task_id, f"{name}: {role} call started"
                    + (f" in {cwd}" if cwd else "") + (f", {len(files)} file(s) attached" if files else ""))
         t0 = time.monotonic()
@@ -238,7 +240,15 @@ class Night:
                             secs=round(time.monotonic() - t0, 1))
         try:
             try:
-                res = self.backends[name].run(prompt, system, **kw)
+                bridge = contextlib.nullcontext()
+                if public_web and stream and stream.network is not None:
+                    bridge = agentweb.serve(self.cfg["agent_web"]["search_url"],
+                                            lambda line: live.event(self.cfg, task_id, line))
+                with bridge as url:
+                    if url:
+                        kw["research_url"] = url
+                        live.event(self.cfg, task_id, "Public research available for this attempt.")
+                    res = self.backends[name].run(prompt, system, **kw)
             finally:
                 if stream:
                     stream.close()
@@ -512,6 +522,8 @@ class Night:
                         raise
                     self.log(f"  #{tid} checking final reply recovered after timeout")
                     answer = f"Recovered after {stopped}.\n\n{answer}"
+                if verify.contract(answer)[0] == "INCOMPLETE" and (reason := diagnostics.blocked_reason(answer)):
+                    raise backends.NetworkBlocked(reason, backends.Result(answer))
                 if not task["push_target"] and (push.requests(answer) or
                         re.search(r"(?im)^BLOCKED:[ \t]*PUSH_TARGET[ \t]*$", answer)):
                     # A different model cannot grant permission. Don't spend a second
@@ -549,8 +561,9 @@ class Night:
                     db.update(self.conn, tid, pending_review=None)
                     self._write_result(task, r.executor, answer, work, check=check,
                                        accepted=False, review=review, reviewer=reviewer)
-                    return self._retry(task, feedback=feedback,
-                                       error=NOT_ACCEPTED + feedback.split("\n")[0][:200])
+                    reason = (diagnostics.incomplete(answer) if verify.contract(answer)[0] == "INCOMPLETE"
+                              else feedback.split("\n")[0][:350])
+                    return self._retry(task, feedback=feedback, error=NOT_ACCEPTED + reason)
                 if repair:
                     if not reviewer or reviewer == r.executor or not passed(review):
                         raise BackendError("A repair needs an independent PASS verdict.")
@@ -611,6 +624,14 @@ class Night:
             if review and not passed(review):
                 return self._retry(task, feedback=review,
                                    error=NOT_ACCEPTED + "rejected by the reviewer")
+        except backends.NetworkBlocked as e:
+            self._keep_transcript(tid, r.executor, e)
+            self._write_result(task, r.executor, e.result.text or str(e), work,
+                               check="Verification was not run. " + str(e), accepted=False)
+            db.update(self.conn, tid, status="failed", attempts=task["attempts"] + 1,
+                      last_error=str(e), feedback=str(e), pending_review=None)
+            self.log(f"  #{tid} -> failed: {e}")
+            return "failed"
         except LoginRequired as e:
             # This was a zero-token startup failure. Keep the task's remaining attempts.
             retry = (work is not None and not task["pending_review"] and not r.recovery
@@ -630,6 +651,8 @@ class Night:
         except BackendError as e:
             if work:
                 self._keep_transcript(tid, r.executor, e)
+            if work and isinstance(e, backends.Incomplete):
+                self._write_result(task, r.executor, e.result.text, work, check=str(e), accepted=False)
             if work and isinstance(e, TimedOut):
                 return self._timed_out(task, r.executor, str(e))
             # One error attempt per run, so an outage can't use up every attempt in seconds.
@@ -900,6 +923,8 @@ class Night:
                 branch = task["push_target"].split("@")[1]
                 contract += (f"\n\nThe host prepared {task['push_target']} in ./{folder}. "
                              "Use this checkout. An empty repository has no initial commit. "
+                             "If earlier work is in the workspace root, integrate its source and "
+                             "tests into this checkout. Exclude caches, secrets and local data. "
                              "Commit the finished work there and leave the tree clean. Do not push "
                              "or look for credentials. The host publishes after checks and review. "
                              f"Put PUSH: {folder} {branch} on its own line just before STATUS. "
@@ -919,6 +944,11 @@ class Night:
         if inventory and GITHUB_TASK.search(task["prompt"]) and not attachments.files(task):
             contract += ("\nFor an inventory of the owner's public repositories, when network "
                          f"access is appropriate, use `{inventory}`. It handles pagination.")
+        public_web = (self.cfg["agent_web"]["enabled"] and c.get("output") == "opencode-json"
+                      and task["source"] != db.REPAIR
+                      and not agentweb.OFFLINE.search(task["prompt"] + "\n" + (task["criteria"] or "")))
+        if public_web:
+            contract = agentweb.INSTRUCTIONS + "\n" + contract
         system = AGENT_SYS + (f" {c['notes']}" if c.get("notes") else "") + "\n\n" + contract
         if task["source"] == db.REPAIR:
             system = ("Work only in the supplied game workspace. Fix the reported engine defect, "
@@ -947,7 +977,7 @@ class Night:
             try:
                 return self.call(executor, tid, "execute",
                                  f"{CONTINUE}\n\n{why}\n\n{prompt}\n\n{contract}", None,
-                                 cwd=str(cwd), args=fill(resume, sid))
+                                 cwd=str(cwd), args=fill(resume, sid), public_web=public_web)
             except BackendError as e:
                 if "no conversation found" not in str(e).lower():
                     raise
@@ -959,7 +989,7 @@ class Night:
             args = fill(fresh, sid)
         if why := "\n\n".join(x for x in (self._why(task), note) if x):
             prompt += f"\n\nEarlier attempts left their files in this workspace.\n\n{why}"
-        return self.call(executor, tid, "execute", prompt, system, cwd=str(cwd), args=args)
+        return self.call(executor, tid, "execute", prompt, system, cwd=str(cwd), args=args, public_web=public_web)
 
     def _verify(self, executor, work: Path, answer: str, tid=None) -> tuple[bool, str, str]:
         """Hold the agent to its STATUS and CHECK lines. Returns (accepted, a note for the

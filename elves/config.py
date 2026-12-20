@@ -54,6 +54,7 @@ DEFAULTS = {
             "view_lan_subnet": "",  # optional private IPv4 subnet for direct token-free access
             "view_lan_control": False,  # grant full queue access only on that subnet
             "view_tasks": True},  # include individual task pages in read-only mode
+    "agent_web": {"enabled": False, "search_url": "http://127.0.0.1:8888"},
     "notify": {"argv": []},
 }
 
@@ -77,6 +78,11 @@ def find_config(path: str | None = None) -> Path | None:
 def load(path: str | None = None) -> dict:
     p = find_config(path)
     cfg = _merge(DEFAULTS, tomllib.loads(p.read_text()) if p else {})
+    from .agentweb import local_search
+    if type(cfg["agent_web"]["enabled"]) is not bool:
+        raise ValueError("agent_web.enabled must be true or false")
+    if cfg["agent_web"]["enabled"]:
+        local_search(cfg["agent_web"]["search_url"])
     for key in ("panzer_war", "panzer_repair", "panzer_publish"):
         if type(cfg["jobs"][key]) is not bool:
             raise ValueError(f"jobs.{key} must be true or false")

@@ -3,7 +3,7 @@ from __future__ import annotations
 import subprocess, sys
 from datetime import datetime
 from pathlib import Path
-from . import db, policy
+from . import db, diagnostics, policy
 
 def digest(cfg, conn, since: str, now: datetime | None = None) -> str:
     now = now or datetime.now().astimezone()
@@ -20,7 +20,9 @@ def digest(cfg, conn, since: str, now: datetime | None = None) -> str:
     for r in rows:
         if r["status"] in ("done", "failed") or (r["status"] == "queued" and r["last_error"]):
             title = " ".join(r["prompt"].split())[:60]
-            error = " ".join((r["last_error"] or "").split())[:110]
+            label, reason = diagnostics.display(r["last_error"] or "")
+            summary = reason if label == "Last error" else f"{label}. {reason}"
+            error = " ".join(summary.split())[:160]
             tail = f" ({error})" if error and r["status"] != "done" else ""
             lines.append(f"  #{r['id']} {r['status']} [{r['backend'] or '-'}] {title}{tail}")
             if base:  # on its own line so Messages makes it tappable
