@@ -127,6 +127,12 @@ def summarize(rows, now):
             prev = row
             continue
         seconds = at - prev["at"] if prev else 0
+        # The web service samples immediately on restart. A two-second
+        # interval can fall entirely between SQLite writes. Keep the prior
+        # baseline for the next full interval unless the service changed.
+        if (0 < seconds < INTERVAL // 2 and latest is not None
+                and all(row[k] == prev[k] for k in ("started", "processes", "connected"))):
+            continue
 
         def delta(key, identity):
             if (0 < seconds <= 2 * INTERVAL and row[identity] is not None

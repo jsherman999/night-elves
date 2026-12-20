@@ -47,6 +47,17 @@ class ResourceTests(unittest.TestCase):
         self.assertIn("Samples overdue", dash.resource_panel(stale))
         self.assertFalse(Path(self.cfg["paths"]["db"]).exists())
 
+    def test_web_restart_does_not_turn_a_gap_between_batches_into_a_zero_rate(self):
+        self.sample(self.t, (1, True, 100, 5), ("a", 10, 0))
+        self.sample(self.t + 60, (1, True, 700, 6), ("a", 15, 600))
+        self.sample(self.t + 62, (1, True, 710, 6), ("a", 15, 600))
+        self.assertEqual(resources.history(self.cfg, self.t + 62)["latest"]["write_bps"], 10)
+        self.sample(self.t + 122, (1, True, 1320, 7), ("a", 15, 1220))
+        data = resources.history(self.cfg, self.t + 122)
+        self.assertEqual(data["latest"]["write_bps"], 10)
+        self.assertEqual(data["hours"][0]["written_bytes"], 1220)
+        self.assertEqual(len(data["minutes"]), 3)
+
     def test_resets_cannot_spike_and_gaps_are_not_counted_as_zeroes(self):
         self.sample(self.t, (1, True, 8, 5), ("a", 10, 100))
         self.sample(self.t + 60, (2, True, 1000, 6), ("b", 35, 210))
