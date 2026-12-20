@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   files TEXT,                                -- JSON [{name, kind, size}] in attachments/<id>/
   criteria TEXT,                             -- "done when": what the result must satisfy
   push_target TEXT,                          -- explicit GitHub owner/repo@branch, agent only
+  studio_service TEXT,                       -- host profile, bound to approved repository
   publish_target TEXT,                       -- consumed destination of a reviewed commit
   publish_oid TEXT,
   publish_stage TEXT,                        -- private host snapshot name
@@ -91,7 +92,7 @@ def connect(path: str) -> sqlite3.Connection:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
     for col, kind in (("run_after", "TEXT"), ("images", "TEXT"), ("files", "TEXT"),
                       ("criteria", "TEXT"), ("session", "TEXT"),  # before 0.2/0.4/0.5/0.7
-                      ("push_target", "TEXT"), ("pending_review", "TEXT"),
+                      ("push_target", "TEXT"), ("pending_review", "TEXT"), ("studio_service", "TEXT"),
                       ("publish_target", "TEXT"), ("publish_oid", "TEXT"),
                       ("publish_stage", "TEXT"), ("publish_state", "TEXT"),
                       ("needs", "TEXT"), ("secs", "REAL"),
@@ -115,7 +116,7 @@ def connect(path: str) -> sqlite3.Connection:
 def add_task(conn, prompt: str, source="cli", priority=5, tier="auto", parent_id=None,
              run_after: str | None = None, files=(), on_insert=None, vision=False,
              criteria: str | None = None, push_target: str | None = None,
-             override_hours: bool = False) -> int:
+             override_hours: bool = False, studio_service=None) -> int:
     """on_insert(id) runs before the commit (attachments use it to move their files into
     place), so other connections never see the task without them. If it raises, nothing is
     added."""
@@ -123,16 +124,16 @@ def add_task(conn, prompt: str, source="cli", priority=5, tier="auto", parent_id
     _check(prompt, priority, tier, list(files), vision)
     now = iso()
     if override_hours:
-        if tier != "auto" or source == REPAIR or run_after:
-            raise ValueError("Override hours requires an Auto task with no scheduled time.")
+        if tier not in TIERS or source == REPAIR or run_after:
+            raise ValueError("Run now cannot be combined with a scheduled time.")
         run_after = now
     try:
         cur = conn.execute(
             "INSERT INTO tasks (created_at, updated_at, source, prompt, priority, tier, parent_id,"
-            " run_after, files, criteria, push_target, override_hours) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " run_after, files, criteria, push_target, override_hours, studio_service) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (now, now, source, prompt, int(priority), tier, parent_id, run_after,
              json.dumps(list(files)) if files else None, (criteria or "").strip() or None,
-             push.validate(push_target, tier), int(override_hours)))
+             push.validate(push_target, tier), int(override_hours), studio_service))
         if on_insert:
             on_insert(cur.lastrowid)
     except BaseException:
@@ -160,10 +161,8 @@ def _check(prompt=None, priority=None, tier=None, files=(), vision=False):
         check_tier(tier, list(files), vision)
 
 def can_override(task) -> bool:
-    """The classifier promotes an Auto task needing tools to agent, retaining needs."""
-    return (task["status"] == "queued" and task["source"] != REPAIR
-            and not task["push_target"] and not task["publish_state"]
-            and (task["tier"] == "auto" or (task["tier"] == "agent" and task["needs"] == "agent")))
+    """A manual Run now overrides the next attempt, never a recurring job."""
+    return task["status"] == "queued" and task["tier"] in TIERS
 
 def request_override(conn, task_id: int) -> None:
     """Apply only to the queued task checked under this write lock."""
@@ -176,7 +175,7 @@ def request_override(conn, task_id: int) -> None:
         if task["status"] != "queued":
             raise ValueError(f"#{task_id} is {task['status']}, so it can't be changed now")
         if not can_override(task):
-            raise ValueError("Only a queued Auto task without a GitHub push can override hours.")
+            raise ValueError("Only a queued task can run now.")
         now = iso()
         conn.execute("UPDATE tasks SET override_hours=1, run_after=?, updated_at=? WHERE id=?",
                      (now, now, task_id))
@@ -203,6 +202,7 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         fields["criteria"] = (fields["criteria"] or "").strip() or None
     if {"prompt", "tier", "criteria", "push_target"} & fields.keys():
         fields["pending_review"] = None
+        fields.setdefault("studio_service", None)
         fields.update(publish_target=None, publish_oid=None, publish_stage=None, publish_state=None)
     if "push_target" in fields:
         fields["push_target"] = push.validate(fields["push_target"], fields.get("tier", t["tier"]))
@@ -212,7 +212,13 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         # Preserve Auto origin on a promoted agent when saving the edit form.
         if fields.get("tier", t["tier"]) != "agent" or t["tier"] != "agent":
             fields["needs"] = None
-    fields["override_hours"] = 0  # edits, normal Run now and requeues revoke an override
+    override = fields.get("override_hours", False)
+    if override and not (fields.get("push_target") and fields.get("status") == "queued"
+                         and not fields.get("run_after") and t["source"] != REPAIR):
+        raise ValueError("Immediate publication needs a new push authorization and no scheduled time.")
+    if override:
+        fields["run_after"] = iso()
+    fields["override_hours"] = int(override)
     fields["updated_at"] = iso()
     sets = ", ".join(f"{k}=?" for k in fields)
     marks = ",".join("?" * len(allowed))
@@ -238,8 +244,9 @@ def requeue(conn, task_id: int) -> None:
 def retry_publish(conn, task_id, target, oid):
     """An explicit reauthorization of one already reviewed snapshot, never a new coding turn."""
     cur = conn.execute(
-        "UPDATE tasks SET status='queued', publish_state='retry', updated_at=?, run_after=?, "
-        "last_error=NULL, archived=0 WHERE id=? AND status='failed' AND publish_state='failed' "
+        "UPDATE tasks SET status='queued', publish_state=CASE WHEN publish_state='service_failed' "
+        "THEN 'service_retry' ELSE 'retry' END, updated_at=?, run_after=?, "
+        "last_error=NULL, archived=0 WHERE id=? AND status='failed' AND publish_state IN ('failed','service_failed') "
         "AND publish_target=? AND publish_oid=? AND publish_stage IS NOT NULL AND push_target IS NULL",
         (iso(), iso(), task_id, target, oid))
     conn.commit()
@@ -308,7 +315,7 @@ def claim(conn, task_id: int, status: str, expected=None) -> bool:
     guard, values = "", []
     if expected is not None:
         for col in ("prompt", "criteria", "tier", "priority", "run_after", "override_hours", "push_target",
-                    "publish_state", "publish_target", "publish_oid"):
+                    "publish_state", "publish_target", "publish_oid", "studio_service"):
             guard += f" AND {col} IS ?"
             values.append(expected[col])
     # Keep the selected row for the attempt's review. Retries read the cleared flag.
@@ -344,6 +351,9 @@ def list_tasks(conn, status=None, limit=50, archived=None):
 
 def requeue_stale(conn) -> int:
     """Tasks left mid-flight by a crashed run go back to the queue."""
+    conn.execute("UPDATE tasks SET status='failed', publish_state='service_failed', updated_at=?, "
+                 "last_error='GitHub verified. Studio installation was interrupted. Retry the service.' "
+                 "WHERE publish_state='installing'", (iso(),))
     conn.execute("UPDATE tasks SET status='failed', publish_state='failed', updated_at=?, "
                  "last_error='Publishing was interrupted. Retry the reviewed commit to verify GitHub.' "
                  "WHERE publish_state='sending'", (iso(),))

@@ -36,21 +36,23 @@ class OverrideTests(Base):
         db.requeue(self.conn, tid)
         self.assertIsNone(self.worker.route(db.get(self.conn, tid)))
 
-    def test_already_promoted_auto_can_override_or_restore_hours(self):
+    def test_single_run_now_button_overrides_hours_for_promoted_auto(self):
         tid = db.add_task(self.conn, "write code", priority=1)
         def act(action):
             web.act(self.cfg, self.conn, tid, {"action": action})
             return db.get(self.conn, tid)
-        waiting = self.worker.size_up(act("now"))
+        db.change(self.conn, tid, run_after=db.iso())
+        waiting = self.worker.size_up(db.get(self.conn, tid))
         self.assertIsNone(self.worker.route(waiting))
         self.assertIn("01:00", web.agent_window_notice(self.cfg, waiting, self.now))
-        self.assertIn("Override hours and run", pages.task(waiting, None))
+        self.assertIn("Run now", pages.task(waiting, None))
+        self.assertNotIn("Override hours and run", pages.task(waiting, None))
         self.assertNotIn("Override hours and run", pages.task(waiting, None, readonly=True))
-        active = act("override_hours")
+        active = act("now")
         self.assertEqual(self.worker.route(active).executor, "claude_agent")
-        self.assertIn("Use normal hours", pages.task(active, None))
+        self.assertIn("Run now requested", pages.task(active, None))
         self.assertFalse(web.agent_window_notice(self.cfg, active, self.now))
-        self.assertIsNone(self.worker.route(act("now")))
+        self.assertIsNotNone(self.worker.route(act("now")))
         act("override_hours")
         db.change(self.conn, tid, prompt="write better code", tier="agent")
         self.assertTrue(db.can_override(db.get(self.conn, tid)))
@@ -83,13 +85,20 @@ class OverrideTests(Base):
         self.assertEqual((task["status"], task["override_hours"]), ("queued", 0))
         self.assertIsNone(self.worker.route(task))
 
-    def test_reject_non_auto_and_incompatible_schedule(self):
-        for kw in [dict(tier="agent"), dict(tier="frontier"), dict(run_after=db.iso())]:
+    def test_agent_and_authorized_push_can_override_hours_once(self):
+        for target in (None, "example/repo@main"):
+            tid = db.add_task(self.conn, "task", tier="agent", override_hours=True, push_target=target)
+            row = db.get(self.conn, tid)
+            self.assertTrue(row["override_hours"])
+            self.assertTrue(db.claim(self.conn, tid, "running", row))
+            self.assertFalse(db.get(self.conn, tid)["override_hours"])
+            self.assertEqual(db.get(self.conn, tid)["push_target"], target)
+
+    def test_reject_maintenance_and_incompatible_schedule(self):
+        for kw in [dict(source=db.REPAIR), dict(run_after=db.iso())]:
             with self.assertRaises(ValueError):
                 db.add_task(self.conn, "task", override_hours=True, **kw)
-        for fields in (dict(tier="agent"), dict(tier="job"), dict(status="running"),
-                       dict(tier="agent", needs="agent", push_target="example/repo@main"),
-                       dict(source=db.REPAIR), dict(status="cancelled")):
+        for fields in (dict(tier="job"), dict(status="running"), dict(status="cancelled")):
             tid = db.add_task(self.conn, "restricted")
             db.update(self.conn, tid, **fields)
             with self.assertRaises(ValueError):
@@ -108,6 +117,6 @@ class OverrideTests(Base):
             self.assertEqual(cli.main(["edit", "1", "--override-hours"]), 0)
             self.assertEqual(db.get(conn, 1)["override_hours"], 1)
             self.assertEqual(cli.main(["edit", "1", "--now"]), 0)
-            self.assertEqual(db.get(conn, 1)["override_hours"], 0)
+            self.assertEqual(db.get(conn, 1)["override_hours"], 1)
             self.assertEqual(cli.main(["add", "--override-hours", "new"]), 0)
             self.assertEqual(db.get(conn, 2)["override_hours"], 1)

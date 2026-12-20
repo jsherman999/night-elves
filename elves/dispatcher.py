@@ -387,10 +387,11 @@ class Night:
             finally:
                 db.add_secs(self.conn, tid, round(time.monotonic() - started, 1))
                 self.stage(tid, None)
-        if task["publish_state"] == "retry":
+        if task["publish_state"] in ("retry", "service_retry"):
             if not db.claim(self.conn, task["id"], "running", task):
                 return "skipped"
-            db.update(self.conn, task["id"], publish_state="sending")
+            db.update(self.conn, task["id"], publish_state=(
+                "installing" if task["publish_state"] == "service_retry" else "sending"))
             try:
                 return self._publish(task["id"])
             finally:
@@ -425,15 +426,28 @@ class Night:
         return bool(task["push_target"] and self.cfg["push"].get("github_app"))
 
     def _publish(self, tid):
+        from . import studio
         self.stage(tid, "agent_done", "Publishing the reviewed commit to GitHub")
         task = db.get(self.conn, tid)
         target, oid, stage = (task[k] for k in ("publish_target", "publish_oid", "publish_stage"))
+        installing = task["publish_state"] == "installing"
+        note = ""
         try:
-            note = publish.send(self.cfg, target, oid, stage)
+            if installing:
+                publish.confirm_head(self.cfg, target, oid, stage)
+                note = f"Confirmed {target} at {oid}."
+            else:
+                note = publish.send(self.cfg, target, oid, stage)
+            if task["studio_service"]:
+                installing = True
+                db.update(self.conn, tid, publish_state="installing")
+                self.stage(tid, "agent_done", "Installing and checking the reviewed Studio service")
+                note += "\n\n" + studio.install(self.cfg, db.get(self.conn, tid))
             status = "done"
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
-            note = (str(exc) if isinstance(exc, (publish.PublishError, github_app.AppError))
-                    else "Could not verify the push. Check the host and retry the reviewed commit.")
+            reason = (str(exc) if isinstance(exc, (publish.PublishError, github_app.AppError, studio.ServiceError))
+                      else f"Host operation failed ({type(exc).__name__}).")
+            note = ((note or "Already pushed.") + " Studio service failed. " if installing else "") + reason
             status = "failed"
         self.log(f"  #{tid} publish: {note}")
         try:
@@ -446,7 +460,8 @@ class Night:
                       last_error=None, feedback=None)
             publish.discard(stage)
         else:
-            db.update(self.conn, tid, status=status, publish_state="failed", last_error=note)
+            db.update(self.conn, tid, status=status, publish_state="service_failed" if installing else "failed",
+                      last_error=note)
         return status
 
     def _process(self, task, r) -> str:
@@ -742,6 +757,15 @@ class Night:
                        "Review the full outgoing history and tree, including changes "
                        "to workflows, for correctness, secrets and unintended files. The host will "
                        "publish it only after PASS. Reject any unexpected changes.")
+            if task["studio_service"]:
+                profile = self.cfg["services"].get(task["studio_service"])
+                if not profile or profile["target"] != task["push_target"]:
+                    raise BackendError("Studio service configuration changed.")
+                prompt += (f" After publication the Studio installs {profile['entries']} as persistent "
+                           "Node services from this exact commit with locked production dependencies, "
+                           "no install scripts and a dedicated data folder. Check the runtime code, "
+                           "dependencies, data handling and listen addresses. The host handles "
+                           "publication, persistent startup and live checks after your verdict.")
         db.update(self.conn, task["id"], status="review")
         review, name = self._manage("agent_review", executor, task, "review", prompt,
                                     AGENT_REVIEW_SYS, work)
@@ -866,7 +890,26 @@ class Night:
             contract = ("End with STATUS: DONE or STATUS: INCOMPLETE, then CHECK: followed by "
                         "your seed replay command. Night Elves runs its own independent checks.")
         if task["push_target"]:
-            contract += "\n\n" + push.NOTE.format(target=task["push_target"])
+            if self._app_push(task) and self.cfg["push"].get("prompt_targets"):
+                env = backends.environ(c, str(cwd))
+                try:
+                    folder = publish.prepare(self.cfg, cwd, task["push_target"], env)
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    raise BackendError(str(exc) if isinstance(exc, ValueError)
+                                       else "Cannot prepare approved repository.") from exc
+                branch = task["push_target"].split("@")[1]
+                contract += (f"\n\nThe host prepared {task['push_target']} in ./{folder}. "
+                             "Use this checkout. An empty repository has no initial commit. "
+                             "Commit the finished work there and leave the tree clean. Do not push "
+                             "or look for credentials. The host publishes after checks and review. "
+                             f"Put PUSH: {folder} {branch} on its own line just before STATUS. "
+                             "Your CHECK runs from the parent workspace. Include the folder in it.")
+            else:
+                contract += "\n\n" + push.NOTE.format(target=task["push_target"])
+            if task["studio_service"]:
+                contract += ("\nThe host installs the approved Studio service from the reviewed commit "
+                             "and verifies it after publication. Stop your test servers as usual. "
+                             "Do not install a login service or mark the host steps incomplete.")
         else:
             contract += ("\n\nNo GitHub writes are authorized. Never seek credentials or attempt "
                          "a push. For local or read-only work omit PUSH. If a required push "
@@ -973,7 +1016,7 @@ class Night:
             names.sort()
             files = (f"\n## Files in {work}\n\n" + "".join(f"- {n}\n" for n in names[:200])
                      if names else f"\n## Files\n\nNothing was saved in {work}.\n")
-            if names and task["source"] != db.REPAIR:
+            if names and task["source"] != db.REPAIR and not self._app_push(task):
                 title = " ".join(task["prompt"].split())[:60]
                 attempt = f" (attempt {task['attempts'] + 1})" if task["attempts"] else ""
                 files += "\n" + commit_workspace(work, f"Task {tid}: {title}{attempt}") + "\n"

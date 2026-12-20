@@ -174,3 +174,120 @@ def send(cfg, target, oid, saved):
                                "branch rules and remote history. No force push was attempted.")
         raise PublishError("Could not verify the reviewed commit on GitHub. Retry to confirm the branch.")
     return f"Pushed and verified {target} at {oid}."
+
+# Only a direct imperative in the submitted text is authority. Never inspect files,
+# pasted code, transcripts, agent responses or saved results for authorization.
+_DIRECT = re.compile(
+    r"(?im)(?:^|[.!;]\s+|\b(?:and|then)\s+)[ \t]*(?:please\s+)?push\s+"
+    r"(?:(?:the|my|all|these|your|this|it|app|code|work|project|everything|changes|fix|fixes|"
+    r"commits?|results?|files?|with|a|readme(?:\.md)?)\s+){0,10}to\s+"
+    r"(?:(?:https://)?github\.com/|git@github\.com:)?"
+    r"(?P<owner>[a-z0-9-]+)/(?P<repo>[a-z0-9_][a-z0-9._-]*?)"
+    r"(?:@(?P<branch>[a-z0-9_][a-z0-9._/-]*?))?/?"
+    r"(?=[.,!;]?(?:[ \t]*(?:$|\n)|\s+(?:and|then)\s)|[.!;]\s)")
+_AMBIGUOUS = re.compile(r"(?i)\b(?:not|never|no|don['’]?t|cannot|avoid|unless|if|without|"
+                        r"example|quote|instead|except|read[- ]only|dry[- ]run)\b|[?`]|^\s*>", re.M)
+
+
+def instruction(cfg, text):
+    """Return an unambiguous owned repo and optional exact branch, without network I/O."""
+    if _AMBIGUOUS.search(text) or len(re.findall(r"\bpush\b", text, re.I)) != 1:
+        return None
+    m = _DIRECT.search(text)
+    if not m or m["owner"].lower() != github_app.owner(cfg).lower():
+        return None
+    name = m["repo"].removesuffix(".git")
+    # Exclude other named GitHub targets, including a source repository.
+    for owner, repo in REPO.findall(text):
+        if (owner.lower() != m["owner"].lower()
+                or repo.rstrip(".").removesuffix(".git").lower() != name.lower()):
+            if owner.lower() == m["owner"].lower() or re.search(
+                    r"(?i)github\.com[/:]" + re.escape(owner + "/" + repo), text):
+                return None
+    if re.search(r"(?i)\b(branch|pull request|fork)\b", text) and not m["branch"]:
+        return None
+    return name, m["branch"]
+
+
+def intake(cfg, text, fields, *, lan=False):
+    """Apply the Studio's opt-in policy at intake only. Manual authorization takes precedence."""
+    settings = cfg["push"]
+    if not settings.get("github_app") or fields.get("tier", "auto") not in ("agent", "auto"):
+        return
+    target = fields.get("push_target")
+    if lan and not settings.get("lan_prompt_targets"):
+        return
+    if not target and settings.get("prompt_targets"):
+        found = instruction(cfg, text)
+        if found:
+            name, branch = found
+            confirmed = suggest(cfg, f"{github_app.owner(cfg)}/{name}")
+            target = confirmed if not branch else confirmed.split("@")[0] + "@" + branch
+    if target:
+        destination(cfg, target)
+        fields.update(tier="agent", push_target=target)
+        from . import studio
+        fields["studio_service"] = studio.request(cfg, text, target)
+
+
+def prepare(cfg, work, target, env):
+    """Provision a full clone or an unborn branch. Only host Git ever sees a token."""
+    name, branch = destination(cfg, target)
+    owner = github_app.owner(cfg)
+    url = push.DEST.format(owner=owner, name=name)
+    work = Path(work).resolve()
+    folder = work / name
+    gitdir = work / (name + ".gitdir")
+    if folder.is_symlink() or gitdir.is_symlink():
+        raise PublishError("Invalid checkout location.")
+    if folder.exists() or gitdir.exists():
+        # Keep in-progress edits on later attempts. Check origin and HEAD again on acceptance.
+        if (folder / ".git").is_file() and gitdir.is_dir():
+            return name
+        raise PublishError("Checkout location occupied. Existing work was preserved.")
+    store().mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=store()) as tmp, tempfile.TemporaryDirectory(dir=work) as transfer:
+        host = Path(tmp)
+        token = github_app.token(cfg, name, read_only=True)
+        heads = _git(host, "ls-remote", "--symref", url, "HEAD", "refs/heads/*", token=token)
+        if heads.returncode:
+            raise PublishError("Could not read the approved repository with the GitHub App.")
+        base = "HEAD"
+        if any(line.endswith("\trefs/heads/" + branch) for line in heads.stdout.splitlines()):
+            base = "refs/heads/" + branch
+        out = Path(transfer) / "source.bundle"
+        prefix = ["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper="]
+        commands = [prefix + ["init", "--quiet", "--template=", "--initial-branch=" + branch,
+                              "--separate-git-dir=" + str(gitdir), name],
+                    prefix + ["-C", name, "remote", "add", "origin", url]]
+        if heads.stdout.strip():
+            if (_git(host, "init", "--bare", "--template=", "-q").returncode or
+                    _git(host, "fetch", "--no-tags", url, base + ":refs/heads/source", token=token).returncode or
+                    _git(host, "bundle", "create", "source.bundle", "refs/heads/source").returncode):
+                raise PublishError("Could not prepare the approved GitHub history.")
+            with out.open("xb") as dest, (host / "source.bundle").open("rb") as source:
+                shutil.copyfileobj(source, dest)
+            commands += [prefix + ["-C", name, "fetch", "--quiet", str(out), "refs/heads/source"],
+                         prefix + ["-C", name, "reset", "--hard", "FETCH_HEAD"]]
+        code, _ = verify.run_check(" && ".join(map(shlex.join, commands)), work,
+                                   dict(env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+                                   push.GIT_TIMEOUT, verify.secrets(cfg))
+        if code != 0:
+            raise PublishError("Could not create the sandbox checkout.")
+    return name
+
+
+def confirm_head(cfg, target, oid, saved):
+    """A service retry may only install the already-published tip. Never push it again."""
+    name, branch = destination(cfg, target)
+    if not STAGE.fullmatch(saved or "") or not OID.fullmatch(oid or ""):
+        raise PublishError("Invalid reviewed commit record.")
+    stage = store() / saved
+    if stage.is_symlink() or not stage.is_dir():
+        raise PublishError("The reviewed commit is missing.")
+    url = push.DEST.format(owner=github_app.owner(cfg), name=name)
+    token = github_app.token(cfg, name, read_only=True)
+    ref = "refs/heads/" + branch
+    head = _git(stage, "ls-remote", "--refs", url, ref, token=token)
+    if head.returncode or head.stdout.strip() != oid + "\t" + ref:
+        raise PublishError("GitHub no longer confirms this commit. Check the current branch.")

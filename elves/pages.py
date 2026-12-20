@@ -207,7 +207,7 @@ def usage_line(t, u, short=False) -> str:
     return f"<p class=use>{' · '.join(bits)}</p>"
 
 def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, archived=None,
-         *, lan: bool = False, site="", app=False, trusted=False) -> str:
+         *, lan: bool = False, site="", app=False, trusted=False, automatic=False) -> str:
     """found: [(task, snippet)] for the search q. archived: the archived tasks, when asked for."""
     waiting = sorted((t for t in rows if t["status"] == "queued"),
                      key=lambda t: (not t["override_hours"], t["run_after"] is None,
@@ -230,7 +230,8 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
     if archived is not None:
         extra += section("Archived", archived, "Nothing archived.", "unarchive")
         extra += "<p class=hint><a href=/>Hide archived</a></p>"
-    access = ("<p class=access>LAN · Full control except GitHub publishing</p>" if lan else
+    access = ("<p class=access>LAN · Owned repository pushes enabled</p>" if lan and automatic else
+              "<p class=access>LAN · Full control except GitHub publishing</p>" if lan else
               "<p class=access>Trusted Tailscale device</p>" if trusted else
               "<form method=post action=/logout><button class='quiet mini'>Sign out</button></form>")
     return page("Queue", f"""<div class=heading><h1>Queue</h1>{access}</div>
@@ -240,16 +241,17 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
 {text_field('prompt','Prompt',placeholder='What should the elves do?',required=True,rows=4,cap=10)}
 {text_field('criteria','Done when',placeholder='How should the result be checked?',rows=2,cap=6)}
 {settings()}
+{'<p class=hint>A direct instruction like “Push to owner/repo” authorizes one reviewed push to your repository. A link alone keeps the work local.</p>' if automatic else ''}
 <div id=override-option><label for=override-hours>
 <input type=checkbox id=override-hours name=override_hours value=1 aria-describedby=override-hint>
-Run now, even outside Claude’s hours</label>
-<p class=hint id=override-hint>Auto only. Applies to the next attempt. Usage limits still apply.</p></div>
+Run now</label>
+<p class=hint id=override-hint>Start as soon as the worker is free, even outside model hours.</p></div>
 <div><label for=from>Use results from earlier tasks</label>
 <input name=from id=from placeholder="Task numbers, e.g. 9, 12"></div>
 <div><label for=files>Attachments <span class=optional>(up to {attachments.MAX_FILES})</span></label>
 <input id=files name=files type=file multiple>
 <p class=hint>Use the agent tier for large files and archives. Images and PDFs need a vision model.</p></div>
-{push_field(lan, site, app)}
+{push_field(lan and not automatic, site, app)}
 <button>Queue task</button></form></details>
 <div class=queue>
 <form method=get action=/ class=search role=search>
@@ -512,7 +514,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     release = (detail or {}).get("release")
     keys = t.keys()
     publication = t["publish_state"] if "publish_state" in keys else None
-    if lan and (t["push_target"] or publication in ("failed", "retry", "sending")):
+    if lan and (t["push_target"] or publication and publication != "verified"):
         readonly, elsewhere = True, site
 
     def button(action, label, cls="", confirm=None):
@@ -524,12 +526,8 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     acts = []
     if not readonly:
         if status == "queued" and not job:
-            if t["override_hours"]:
-                acts.append(button("now", "Use normal hours", "quiet"))
-            else:
+            if not t["override_hours"]:
                 acts.append(button("now", "Run now"))
-                if db.can_override(t):
-                    acts.append(button("override_hours", "Override hours and run", "quiet"))
         if status in ("failed", "cancelled", "done") and not job and not (release and status == "done"):
             acts.append(button("retry", "Run again" if status == "done" else "Put back in the queue"))
         if t["archived"]:
@@ -548,7 +546,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
              ("Added", f"{local(t['created_at']):%a %b %d %H:%M}")]
     if status == "queued":
         schedule = f"{local(t['run_after']):%a %b %d %H:%M}" if t["run_after"] else "Nightly run"
-        facts.append(("Scheduled", "Due now · hours overridden" if t["override_hours"] else schedule))
+        facts.append(("Scheduled", "Next available worker" if t["override_hours"] else schedule))
     if t["backend"]:
         facts.append(("Last backend" if status == "queued" else "Backend", t["backend"]))
     if "needs" in keys and t["needs"]:
@@ -559,6 +557,8 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         facts.append(("Ran out of time", f"{t['timeouts']}x"))
     if t["archived"]:
         facts.append(("Kept", "archived"))
+    if "studio_service" in keys and t["studio_service"]:
+        facts.append(("Studio service", t["studio_service"]))
     head = (f"<div class=th><h1>Task #{tid} <span class='pill {e(status)}'>{e(status)}</span></h1>"
             f"<div class=acts>{''.join(acts)}</div></div><dl class=facts>"
             + "".join(f"<div><dt>{e(k)}</dt><dd>{e(str(v))}</dd></div>" for k, v in facts) + "</dl>")
@@ -566,7 +566,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         head += f"<div class=stats>{usage_line(t, usage)}</div>"
     notice = (detail or {}).get("window_notice")
     if status == "queued" and t["override_hours"] and not readonly:
-        head += ("<p class=hint>The next attempt can run outside normal hours. "
+        head += ("<p class=hint>Run now requested. Waiting for the worker. "
                  "Saving edits restores normal hours. Usage limits still apply.</p>")
     if notice and notice not in (msg or ""):
         head += f"<p class=msg>{e(notice)}</p>"
@@ -612,16 +612,18 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     if publication:
         target, oid = t["publish_target"], t["publish_oid"]
         label = {"failed": "Push failed", "retry": "Push queued", "sending": "Publishing",
-                 "verified": "Verified on GitHub"}[publication]
+                 "installing": "Pushed · checking Studio service", "service_retry": "Studio restart queued",
+                 "service_failed": "Pushed · Studio service failed",
+                 "verified": "GitHub and Studio verified" if t["studio_service"] else "Verified on GitHub"}[publication]
         commit = f"<code>{e(oid)}</code>"
-        if publication == "verified":
+        if publication in ("verified", "installing", "service_retry", "service_failed"):
             commit = f'<a href="https://github.com/{e(target.split("@")[0])}/commit/{e(oid)}">{commit}</a>'
         retry = ""
-        if app and not readonly and publication == status == "failed":
+        if app and not readonly and status == "failed" and publication in ("failed", "service_failed"):
             retry = f"""<form method=post action=/tasks/{tid}><input type=hidden name=action value=publish>
 <input type=hidden name=target value="{e(target)}"><input type=hidden name=oid value="{e(oid)}">
 <p>Retry this exact reviewed commit without running the coding agent again.
-<a href=/github>Check App access</a></p><button>Retry push only</button></form>"""
+<a href=/github>Check App access</a></p><button>{'Retry Studio service' if publication == 'service_failed' else 'Retry push only'}</button></form>"""
         main.append(f'<section class="card github"><h2>{label}</h2><p>{e(target)} · {commit}</p>{retry}</section>')
     if job or repair or readonly or status not in db.EDITABLE:
         about = f'<div class=read>{e(t["prompt"])}</div>'
@@ -635,7 +637,8 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         permission = ""
         queue_push = ""
         if app and not lan and status in ("failed", "cancelled"):
-            queue_push = '<button name=queue_push value=1>Save and queue with push</button>'
+            queue_push = ('<button name=queue_push value=1>Save and queue with push</button>'
+                          '<button name=queue_push value=now>Run now with push</button>')
         if t["push_target"]:
             permission = (f"<p class=alert>Push authorized for <code>{e(t['push_target'])}</code>. "
                           "Saving or requeueing clears this permission unless you authorize it again.</p>")

@@ -172,7 +172,7 @@ elf add "Summarise the open issues in ~/notes/issues.md"
 elf add -p 1 -t frontier "Design the schema for the access-review tool"
 elf add -t agent "Capture 5 seconds of the Bluesky firehose to a JSON file"
 elf add --override-hours "Check the latest release notes and summarize the changes"
-elf edit 8 --override-hours           # run an existing queued Auto task now
+elf edit 8 --override-hours           # run a queued Auto or Agent task now
 elf add --at 01:30 -t agent "Record which hosts answer ping on the LAN"
 elf add -t agent --done-when "a screenshot of each form is in shots/" \
         "Clone github.com/me/app, run it, and screenshot its forms with Playwright"
@@ -191,26 +191,21 @@ elf cancel 4 5          # take queued tasks out of the queue
 elf edit 4 -t agent -p 2 --at 01:30    # also --prompt, --done-when, --now, --tonight
 ```
 
-Only queued, failed or cancelled tasks can be edited. **Run now** and
-`elf edit ID --now` make a task due immediately under normal backend hours.
-`--tonight` removes the scheduled time so the nightly run can pick it up.
+Only queued, failed or cancelled tasks can be edited. Use `--tonight` to
+remove a scheduled time and leave the task for the nightly run.
 
-### Run an Auto task outside normal hours
+### Run now
 
-- On **Queue → New task**, leave the tier on **Auto**, check **Run now, even
-  outside Claude’s hours** and submit. Leave **Run at** blank.
-- For a queued Auto task, open its task number and select **Override hours
-  and run**. This also works after Auto has selected **Agent**. Save any
-  changes first. CLI users can run `elf edit ID --override-hours`.
-- The worker checks the queue every minute. It takes override requests first
-  when free. It leaves an active run alone. Auto still chooses the models.
-  Claude can start before 01:00 if selected. Authentication, availability,
-  review, sandbox, spending and run limits still apply.
-- The override lasts until the worker claims the next attempt. Retries use
-  normal hours. **Use normal hours** clears a pending override and leaves
-  the task due. Editing, rescheduling or cancelling also clears it.
-- This option is limited to Auto tasks without a GitHub push. Explicit tiers,
-  scheduled maintenance jobs and repair tasks keep their usual hours.
+On **Queue → New task**, check **Run now**. On an existing queued task, open
+its number and tap **Run now**. The worker checks every minute, prioritizes
+these requests, and ignores backend hours for the next attempt. It finishes
+any active job first. This works for all ordinary tiers, including GitHub
+pushes. The equivalent commands are `elf add --now 'task'` and `elf edit ID --now`.
+The older `--override-hours` option and API action are aliases.
+
+The override is consumed when the worker claims the task. Usage limits and
+review still apply. Edits and rescheduling clear a pending request. Scheduled
+maintenance keeps its own timetable.
 
 Results land in `~/.night-elves/results/<id>.md`, with a `digest-<date>.txt`
 after each run.
@@ -400,8 +395,8 @@ the token (HttpOnly, SameSite=Strict, Secure over HTTPS), so changing
 | `GET /tasks/<id>` | one task, with its result text and its files |
 | `GET /tasks/<id>/f/<n>` | its nth file (1-based) |
 | `POST /tasks/<id>` `{"action": "save", "prompt", "tier", "priority", "at", "criteria", "push_target"}` | edit it (`"at": ""` clears the time) |
-| `POST /tasks/<id>` `{"action": "now" \| "cancel" \| "retry"}` | make it due under normal hours, cancel it, requeue it |
-| `POST /tasks/<id>` `{"action":"override_hours"}` | override backend hours once for a queued Auto task |
+| `POST /tasks/<id>` `{"action": "now" \| "cancel" \| "retry"}` | run it immediately outside model hours, cancel it, requeue it |
+| `POST /tasks/<id>` `{"action":"override_hours"}` | backward-compatible alias for now |
 | `POST /github/suggest` `{"prompt": "..."}` | suggest a default branch without approving a push (App mode) |
 | `POST /tasks/<id>` `{"action":"publish","target":"owner/repo@branch","oid":"..."}` | retry a failed App push for this exact reviewed commit |
 | `POST /tasks/<id>` `{"action": "archive" \| "unarchive"}` | take a finished task off the recent list, or put it back |
@@ -490,8 +485,10 @@ always grants read-only access.
 | Also set `view_lan_control = true` | Queue control except GitHub publishing | View token required |
 
 **Every device on a trusted subnet with full control can see files and logs,
-run agents and use paid models.** Use the authenticated main site to approve or
-retry GitHub pushes. LAN controls cannot edit tasks awaiting an approved push.
+run agents and use paid models.** With `push.lan_prompt_targets = true`, direct
+home clients can also request owned repository pushes, edit and retry those
+tasks and request configured services. This includes private repositories.
+Other viewers remain read-only. App registration stays on the main site.
 Traffic on this port uses plain HTTP. Only enable controls on a network you
 trust. Keep guest devices off that subnet and avoid forwarding this port.
 
@@ -573,8 +570,7 @@ still be downloaded individually. The originals live in
 `/t/<id>` separates **Task details**, **Run settings**, **Attachments** and
 the **Run record**. The prompt and completion criteria expand as you type.
 Use **Show all** to read a long field without scrolling inside it. **Discard**
-resets unsaved changes. Save edits before selecting **Run now** or
-[**Override hours and run**](#run-an-auto-task-outside-normal-hours).
+resets unsaved changes. Save edits before selecting [**Run now**](#run-now).
 
 While a task runs or approaches its scheduled time, the page refreshes every
 30 seconds when visible and near the top. Editing pauses refresh. During a
@@ -1062,8 +1058,32 @@ With `push.github_app = false`, the original host Git credential helper is
 used. For that mode, run `gh auth login` and `gh auth setup-git --hostname github.com`
 as needed. `github.check_host_login = true` checks the signed-in account
 against `github.owner`. Both modes keep credentials outside the agent sandbox.
-Public reads use anonymous HTTPS. To work on private code, supply an authorized
-workspace clone with its history. Consider who can see the workspace on your LAN.
+With `push.prompt_targets = true`, the host prepares the selected branch
+using a single-repository read token. The sandbox receives a local Git bundle
+or an initialized checkout for an empty repository. No token enters the checkout.
+Without this option, supply an authorized clone for private work.
+
+#### Persistent Studio services
+
+Configure a Node service on the Studio in `config.toml`. The example file
+shows a two-process setup. In the same job that requests a push, ask to
+**start the app on the Mac Studio**. The destination must match the service
+profile. Night Elves runs the check and requests an independent review of the
+code, dependencies and runtime behavior before publishing.
+
+After verifying GitHub, the host extracts that exact commit, installs locked
+production dependencies with lifecycle scripts disabled, then runs the
+configured Node entry points as per-user launchd jobs. Agents stop their
+own test servers. Only the host starts the persistent services. Each program
+must own its loopback port and return HTTP 200 with the configured marker.
+Use **Retry Studio service** to check the GitHub revision and restart a failed
+installation without repeating the coding turn or push.
+
+Launch definitions live in `~/Library/LaunchAgents/com.nightelves.studio.*`.
+Data and logs live in `~/Library/Application Support/Night Elves/Services/<name>`.
+The runtime uses Node 26, scoped filesystem permissions, network access and a
+clean environment. A failed health check restores the previous launch definitions.
+Any configured Tailscale Serve route is managed separately.
 
 #### Approve one destination
 
@@ -1076,7 +1096,17 @@ You can also use `push_target` in authenticated JSON requests or the CLI.
 elf add -t agent --push-to owner/repo@feature/example 'Fix the tests and commit the change'
 ```
 
-Prompt text and attachments cannot authorize a push. Editing the prompt,
+With the GitHub App and `push.prompt_targets = true`, a direct instruction
+such as **Push everything with a README to https://github.com/owner/repo.git**
+authorizes one reviewed push on a newly submitted Auto or Agent task. Use
+`owner/repo@branch` for a specific branch. The host verifies the owned repository
+and looks up its default branch. A link alone, attached text, previous results
+and model output grant no permission. If a request is ambiguous, use the
+explicit target field. Direct home LAN controls require the additional
+`push.lan_prompt_targets` switch. Both options default to off.
+
+Use **Run now with push** to give a failed task a new destination and run
+the next attempt immediately. Editing the prompt,
 criteria or tier clears permission unless the edit includes a new target.
 An ordinary requeue clears it too. For a failed or cancelled task that needs
 a new coding run, set the target and use **Save and queue with push**.

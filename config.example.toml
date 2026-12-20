@@ -312,7 +312,16 @@ inventory_command = ""       # optional public listing hint for agents, never ru
 
 [push]
 github_app = false           # set one owner below, github.owner and web.public_url, then visit /github
-owners = []                  # allowed GitHub owners. Each push also needs --push-to owner/repo@branch
+owners = []                  # configure just github.owner when using the App
+prompt_targets = false       # direct push instructions select one owned repo, also prepare private checkouts
+lan_prompt_targets = false   # trusted LAN control includes owned pushes and managed services
+
+# [services.bhose]
+# target = "owner/bhose@main"
+# entries = ["service.js", "dashboard/server.js"]
+# data_env = "BHOSE_DATA_DIR"
+# checks = ["http://127.0.0.1:8787/api/health", "http://127.0.0.1:8788/"]
+# expect = ['"connected":true', "Bluesky firehose dashboard"]
 
 [web]
 host = "127.0.0.1"           # keep on loopback; publish through Tailscale or a tunnel

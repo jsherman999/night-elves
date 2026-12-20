@@ -152,7 +152,7 @@ def agent_window_notice(cfg: dict, task, now: datetime) -> str:
     Check all configured choices. An open window does not guarantee remaining quota.
     """
     if (task["tier"] != "agent" or task["status"] != "queued" or task["pending_review"]
-            or ("publish_state" in task.keys() and task["publish_state"] == "retry")
+            or ("publish_state" in task.keys() and task["publish_state"] in ("retry", "service_retry"))
             or task["override_hours"] or not task["run_after"] or task["run_after"] > db.iso(now)):
         return ""
     for offset in range(24):
@@ -164,10 +164,8 @@ def agent_window_notice(cfg: dict, task, now: datetime) -> str:
         if route:
             if not offset:
                 return ""
-            hint = (" Auto selected Agent. Choose “Override hours and run” for one immediate attempt."
-                    if db.can_override(task) else "")
             return (f"Waiting for {route.executor}. Its next run window opens at {hour:02d}:00 "
-                    "on the Studio. Run now still respects this window." + hint)
+                    "on the Studio. Choose Run now to start outside this window.")
     return ""
 
 def task_detail(cfg: dict, conn, task) -> dict:
@@ -213,6 +211,8 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
         target = d.get("target")
         publish.destination(cfg, target)
         db.retry_publish(conn, tid, target, str(d.get("oid") or ""))
+        if db.get(conn, tid)["publish_state"] == "service_retry":
+            return f"#{tid} will retry the Studio service without repeating the push."
         return f"#{tid} will retry the reviewed commit without running the agent again."
     if action in ("resubmit", "guide"):
         t = db.get(conn, tid)
@@ -246,13 +246,9 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
         db.archive(conn, tid, action == "archive")
         return (f"Archived #{tid}; its result is kept and can still be searched and used"
                 if action == "archive" else f"#{tid} is back on the recent list")
-    if action == "override_hours":
+    if action in ("now", "override_hours"):  # keep old Shortcuts and open browser tabs working
         db.request_override(conn, tid)
-        return f"#{tid} is due now. The next attempt can run outside normal hours. Usage limits still apply."
-    if action == "now":
-        db.change(conn, tid, ("queued",), run_after=db.iso())
-        notice = agent_window_notice(cfg, db.get(conn, tid), datetime.now().astimezone())
-        return f"#{tid} is due. {notice}" if notice else f"#{tid} is due. The queue checks within a minute."
+        return f"#{tid} is due now. The worker checks within a minute and starts when free."
     if action != "save":
         raise ValueError(f"unknown action {action!r}")
     fields = {k: d[k] for k in ("prompt", "tier", "priority", "criteria", "push_target") if k in d}
@@ -266,8 +262,14 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
     if "at" in d:
         fields["run_after"] = run_after(str(d["at"] or "").strip() or None)
     if d.get("queue_push"):
+        current = db.get(conn, tid)
+        if current is None:
+            raise LookupError(f"no task #{tid}")
+        publish.intake(cfg, fields.get("prompt", current["prompt"]), fields)
         if not fields.get("push_target") or not cfg["push"].get("github_app"):
             raise ValueError("Choose one GitHub push target before queueing.")
+        if d.get("queue_push") == "now":
+            fields.update(run_after=None, override_hours=True)
         db.change(conn, tid, ("failed", "cancelled"), vision=attachments.local_vision(cfg),
                   status="queued", attempts=0, timeouts=0, last_error=None, archived=0,
                   budget_from=db.iso(), **fields)
@@ -320,6 +322,7 @@ def _system_proxy(connection):
 
 def make_handler(cfg: dict, token: str | None):
     publishing = dict(app=cfg["push"].get("github_app"), site=cfg["web"].get("public_url", ""))
+    lan_push = bool(publishing["app"] and cfg["push"].get("lan_prompt_targets"))
     # The browser cookie is derived from the token, so changing the token signs every browser out.
     # The LAN listener reuses the queue routes without any main-site credentials.
     session = (hmac.new(token.encode(), b"night-elves web session", hashlib.sha256).hexdigest()
@@ -627,8 +630,10 @@ def make_handler(cfg: dict, token: str | None):
                     rows = db.list_tasks(conn, limit=300)
                     use = db.usage(conn, [t["id"] for t in [*rows, *(old or []),
                                                             *(t for t, _ in found or [])]])
+                    automatic = cfg["push"].get("prompt_targets") and (
+                        cfg["push"].get("lan_prompt_targets") if lan else bool(token))
                     return self._send(200, pages.home(rows, msg, use, q, found, old, lan=lan,
-                                                       trusted=trusted, **publishing), HTML)
+                                                       automatic=automatic, trusted=trusted, **publishing), HTML)
                 finally:
                     conn.close()
             if u.path == "/workflow":  # the flowcharts of how a task is worked
@@ -678,7 +683,7 @@ def make_handler(cfg: dict, token: str | None):
                           and f.size <= artifacts.MAX_IMAGE][:24] if listing else [])
                 return self._send(200, pages.task(
                     t, self._result(t), msg, raw, shots, use, task_detail(cfg, conn, t),
-                    guide.read(cfg, t["id"]), listing=listing, lan=lan, **publishing), HTML)
+                    guide.read(cfg, t["id"]), listing=listing, lan=lan and not lan_push, **publishing), HTML)
             finally:
                 conn.close()
 
@@ -711,10 +716,11 @@ def make_handler(cfg: dict, token: str | None):
                 return self._send(401, pages.sign_in("That token didn't match.", github=github), HTML)
             if u.path == "/logout":
                 return self._redirect("/", self._cookie("", 0) if self._same_origin() else None)
-            if (lan or not token) and (d.get("push_target") or d.get("queue_push") or d.get("action") == "publish"):
+            local_push = lan and lan_push
+            if not local_push and (lan or not token) and (d.get("push_target") or d.get("queue_push") or d.get("action") == "publish"):
                 return self._send(403, {"error": "Sign in on the main site to authorize publishing."})
             if u.path == "/github/suggest":
-                if lan or not token or not publishing["app"] or not self._authed():
+                if not local_push and (lan or not token or not publishing["app"] or not self._authed()):
                     return self._send(403, BAD_TOKEN)
                 try:
                     target = publish.suggest(cfg, str(d.get("prompt") or ""))
@@ -739,12 +745,18 @@ def make_handler(cfg: dict, token: str | None):
                         kw = dict(source="web", tier=tier, run_after=after, override_hours=override,
                                   priority=int(d.get("priority") or priority),
                                   criteria=str(d.get("criteria") or ""), push_target=d.get("push_target"))
+                        if token or lan:
+                            publish.intake(cfg, text, kw, lan=lan)
                         tid, nfiles = queue(cfg, conn, text, staged, refs, **kw)
                     except (ValueError, OSError) as e:
                         if self._wants_json():
                             return self._send(400, {"error": str(e), "message": f"Not queued: {e}"})
                         return self._redirect("/?m=" + quote(f"Not queued: {e}"))
                     msg = queued_msg(tid, after, nfiles, refs)
+                    if kw.get("push_target"):
+                        msg += f". Approved push to {kw['push_target']}"
+                    if kw.get("studio_service"):
+                        msg += f". Studio service {kw['studio_service']}"
                     if override:
                         after = db.get(conn, tid)["run_after"]
                         msg += ". Due now. The next attempt can run outside normal hours."
@@ -756,17 +768,19 @@ def make_handler(cfg: dict, token: str | None):
                     if not self._wants_json():
                         return self._redirect("/?m=" + quote(msg))
                     return self._send(201, {"id": tid, "status": "queued", "run_after": after,
-                                            "files": nfiles, "message": msg})
+                                            "files": nfiles, "message": msg,
+                                            "push_target": kw.get("push_target"),
+                                            "studio_service": kw.get("studio_service")})
                 if m and m.group(1) == "tasks":
                     if not lan and not self._authed(d.get("token")):
                         return self._send(401, {"error": "unauthorized"})
                     tid = int(m.group(2))
                     try:
-                        if lan:
+                        if lan and not lan_push:
                             # Serialize the permission check with the edit on this connection.
                             conn.execute("BEGIN IMMEDIATE")
                             t = db.get(conn, tid)
-                            if t and (t["push_target"] or t["publish_state"] in ("failed", "retry", "sending")):
+                            if t and (t["push_target"] or t["publish_state"] and t["publish_state"] != "verified"):
                                 return self._send(403, {"error": "Open this task on the signed-in site."})
                         msg, code = act(cfg, conn, tid, d), 200
                     except LookupError as e:
@@ -900,7 +914,8 @@ def make_view_handler(cfg: dict, token: str):
 
         def do_POST(self):
             path = urlparse(self.path).path
-            if controls and self._direct() and re.fullmatch(r"/tasks(?:/\d+)?", path):
+            if controls and self._direct() and (re.fullmatch(r"/tasks(?:/\d+)?", path)
+                    or (path == "/github/suggest" and cfg["push"].get("lan_prompt_targets"))):
                 # A browser on the LAN can visit an unrelated website. Reject foreign
                 # and missing origins before reading a form or staging an upload.
                 expected = "http://" + self.headers["Host"].lower()

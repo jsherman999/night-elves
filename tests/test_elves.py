@@ -1403,10 +1403,10 @@ class DashboardTests(Base):
         self.assertTrue(db.get(self.conn, tid)["override_hours"])
         self.assertEqual(lan(f"/tasks/{tid}", b'{"action":"now"}', headers)[0], 200)
         self.assertTrue(db.classify(self.conn, db.get(self.conn, tid), "agent"))
-        self.assertIn("Override hours and run", lan(f"/t/{tid}")[1])
+        self.assertNotIn("Override hours and run", lan(f"/t/{tid}")[1])
         self.assertEqual(lan(f"/tasks/{tid}", b'{"action":"override_hours"}', headers)[0], 200)
         self.assertTrue(db.get(self.conn, tid)["override_hours"])
-        self.assertEqual(lan("/tasks", b'{"prompt":"x","tier":"agent","override_hours":true}', headers)[0], 400)
+        self.assertEqual(lan("/tasks", b'{"prompt":"x","tier":"local","override_hours":true,"at":"2pm"}', headers)[0], 400)
 
     def test_lan_controls_recheck_network_and_origin_without_trusting_tokens(self):
         import ipaddress

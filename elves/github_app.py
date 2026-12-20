@@ -163,9 +163,11 @@ def installation(cfg, repo=None):
     return signed, info
 
 
-def token(cfg, repo, *, metadata_only=False, contents_only=False):
+def token(cfg, repo, *, metadata_only=False, contents_only=False, read_only=False):
     signed, info = installation(cfg, repo)
     permissions = {"contents": "write"} if contents_only else PERMISSIONS
+    if read_only:
+        permissions = {"contents": "read"}
     grant = api(f"/app/installations/{info['id']}/access_tokens", signed,
                 {"repositories": [repo], "permissions": {"metadata": "read"} if metadata_only else permissions})
     access = grant.get("token")

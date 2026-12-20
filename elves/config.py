@@ -42,7 +42,8 @@ DEFAULTS = {
               "classifier": "",  # sizes up auto tasks (agent, web or answer); "" = local, "off"
               "guide": ""},  # writes a task's Guide / fix; "" = frontier_sub, else frontier_api
     "github": {"owner": "", "inventory_command": ""},  # read context only, never grants writes
-    "push": {"owners": [], "github_app": False},
+    "push": {"owners": [], "github_app": False, "prompt_targets": False, "lan_prompt_targets": False},
+    "services": {},
     "backends": {},
     "web": {"host": "127.0.0.1", "port": 8377, "token_env": "ELVES_TOKEN", "sms_allow": [],
             "max_upload_mb": 2048,  # one task's files, sent through the web intake
@@ -121,6 +122,16 @@ def load(path: str | None = None) -> dict:
     if cfg["push"]["github_app"]:
         from . import github_app
         github_app.manifest(cfg)  # validate the allowed account and HTTPS callback
+    for name in ("prompt_targets", "lan_prompt_targets"):
+        if type(cfg["push"][name]) is not bool:
+            raise ValueError(f"push.{name} must be true or false")
+    if cfg["push"]["lan_prompt_targets"] and not cfg["push"]["prompt_targets"]:
+        raise ValueError("LAN prompt publishing requires push.prompt_targets")
+    if cfg["push"]["prompt_targets"] and not cfg["push"]["github_app"]:
+        raise ValueError("Prompt publishing requires the GitHub App")
+    if cfg["services"]:
+        from . import studio
+        studio.validate(cfg)
     web = cfg["web"]
     login, ips = web["tailscale_login"], web["tailscale_ips"]
     if login or ips:

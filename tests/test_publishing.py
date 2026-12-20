@@ -297,3 +297,82 @@ class AppTest(Base):
             send.assert_called_once()
             self.assertEqual(len(worker.calls), 1)
             self.assertEqual(len(manager.calls), 1)
+
+    def enable_services(self):
+        self.cfg["push"].update(prompt_targets=True, lan_prompt_targets=True)
+        self.cfg["services"] = {"demo": dict(target=TARGET, entries=["server.js"], data_env="DEMO_DATA_DIR",
+                                              checks=["http://127.0.0.1:8787/"], expect=["ready"])}
+
+    def test_prompt_must_contain_direct_owned_instruction(self):
+        self.enable_services()
+        for text in ("Read https://github.com/alice/demo", "Don't push to alice/demo",
+                     "Can you push to alice/demo?", "Push to alice/demo or alice/other",
+                     "Push to eve/demo", "Never push to alice/demo", "Example: push to alice/demo",
+                     "Push to https://github.com/alice/demo/issues/1", "Push to alice/demo on branch test",
+                     "Push to alice/demo and push to alice/other", "Read alice/other. Push to alice/demo",
+                     "Push to alice/demo.evil.com/path", "Run a dry run and push to alice/demo"):
+            with self.subTest(text=text):
+                self.assertIsNone(publish.instruction(self.cfg, text))
+        with patch.object(publish, "suggest", return_value="alice/demo@stable") as suggest:
+            fields = {}
+            publish.intake(self.cfg, "Fix it and push to alice/demo.", fields)
+            self.assertEqual(fields["push_target"], "alice/demo@stable")
+            publish.intake(self.cfg, "Push to alice/demo@feature/v2", fields := {})
+            self.assertEqual(fields["push_target"], "alice/demo@feature/v2")
+            self.assertIsNone(fields["studio_service"])
+            self.assertEqual(suggest.call_count, 2)
+
+    def test_lan_auto_to_approved_immediate_agent_and_service(self):
+        self.enable_services()
+        self.serve(lan=True)
+        self.assertIn("name=push_target", self.request("/")[1])
+        prompt = ("Build a dashboard. Push everything with a readme to https://github.com/alice/demo.git "
+                  "and start the app running on the Mac Studio when done")
+        with patch.object(publish, "suggest", return_value=TARGET):
+            code, data, _ = self.request("/tasks", dict(prompt=prompt, tier="auto", override_hours=True))
+        self.assertEqual(code, 201, data)
+        with db.connect(self.cfg["paths"]["db"]) as conn:
+            task = db.get(conn, json.loads(data)["id"])
+            self.assertEqual((task["tier"], task["push_target"], task["studio_service"], task["override_hours"]),
+                             ("agent", TARGET, "demo", 1))
+            self.assertIn("Run now requested", self.request("/t/1")[1])
+            self.assertEqual(self.request("/tasks/1", {"action": "now"})[0], 200)
+            self.assertEqual(self.request("/tasks/1", {"action": "override_hours"})[0], 200)
+            db.change(conn, 1, prompt="new instructions")
+            self.assertIsNone(db.get(conn, 1)["studio_service"])
+            self.assertIsNone(db.get(conn, 1)["push_target"])
+        self.assertEqual(self.request("/tasks", dict(prompt="hello", push_target="eve/demo@main"))[0], 400)
+
+    def test_immediate_retry_from_failed_task(self):
+        self.enable_services()
+        tid = db.add_task(self.conn, "Build. Push to alice/demo and start it on the Studio.")
+        db.update(self.conn, tid, status="failed", attempts=2)
+        with patch.object(publish, "suggest", return_value=TARGET):
+            web.act(self.cfg, self.conn, tid, dict(queue_push="now"))
+        t = db.get(self.conn, tid)
+        self.assertEqual((t["push_target"], t["studio_service"], t["status"], t["override_hours"]),
+                         (TARGET, "demo", "queued", 1))
+        self.assertTrue(t["run_after"])
+
+    def test_service_retry_checks_remote_and_never_repeats_push(self):
+        from elves import studio
+        tid = self.clone()
+        self.enable_services()
+        self.cfg["push"]["prompt_targets"] = False
+        db.update(self.conn, tid, studio_service="demo", prompt="Start it on the Studio")
+        manager, worker = Fake("PASS\nchecked"), Fake(DONE)
+        with patch.object(publish, "send", return_value="Verified") as send, \
+             patch.object(studio, "install", side_effect=[studio.ServiceError("offline"), "running"]) as install, \
+             patch.object(publish, "confirm_head") as head:
+            self.night(4, worker=worker, manager=manager).run(max_tasks=1)
+            t = db.get(self.conn, tid)
+            self.assertEqual(t["publish_state"], "service_failed", t["last_error"])
+            self.assertIn("Retry Studio service", pages.task(t, None, app=True))
+            web.act(self.cfg, self.conn, tid, dict(action="publish", oid=self.oid, target=TARGET))
+            self.assertEqual(db.get(self.conn, tid)["publish_state"], "service_retry")
+            self.night(5, worker=worker, manager=manager).process(db.get(self.conn, tid))
+            self.assertEqual(db.get(self.conn, tid)["status"], "done")
+            self.assertEqual(install.call_count, 2)
+            self.assertEqual(len(worker.calls), 1)
+            head.assert_called_once()
+            send.assert_called_once()

@@ -113,6 +113,17 @@ try {
   await preview.locator('#live-close').tap();
   await toggle.tap();
   check(await preview.locator('#live').getAttribute('data-node') === 'check', 'preview resumes and moves the light');
+  const queued = await phone.request.post(base + '/tasks', {data:{prompt:'Example job',tier:'agent'}});
+  check(queued.status() === 201, 'an Agent job enters the isolated queue');
+  const task = await queued.json();
+  await preview.goto(base + '/t/' + task.id);
+  const now = preview.getByRole('button', {name:'Run now',exact:true});
+  check(await now.count() === 1 && await preview.locator('input[value=override_hours]').count() === 0,
+        'one Run now button on the phone');
+  await now.tap();
+  await preview.getByText(/Run now requested/).waitFor({timeout:5000});
+  const updated = await (await phone.request.get(base + '/tasks/' + task.id, {headers:{Authorization:'Bearer demo-token-0123456789'}})).json();
+  check(!!updated.override_hours && !!updated.run_after, 'one tap bypasses model hours and makes the job due');
   await phone.close();
   check(errors.length === 0, 'no script errors' + (errors.length ? ': ' + errors.join('; ') : ''));
   console.log('PASS');
