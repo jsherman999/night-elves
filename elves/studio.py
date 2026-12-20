@@ -1,6 +1,7 @@
 """Install a host-configured Node service from the exact reviewed GitHub revision."""
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -111,6 +112,18 @@ def _launch(*args, check=True):
     return result
 
 
+def _bootstrap(domain, path):
+    # bootout returns before launchd releases the old label. A replacement or
+    # rollback can briefly get EIO even though the new plist is valid.
+    for attempt in range(21):
+        result = _launch("bootstrap", domain, str(path), check=False)
+        if result.returncode == 0:
+            return
+        if result.returncode != errno.EIO or attempt == 20:
+            raise ServiceError(f"launchd could not load {path.name} (exit {result.returncode}).")
+        time.sleep(.25)
+
+
 def _responds(url, marker):
     u = urlsplit(url)
     conn = http.client.HTTPConnection("127.0.0.1", u.port, timeout=2)
@@ -179,19 +192,22 @@ def install(cfg, task):
                 _launch("bootout", job, check=False)
             touched.append((path, job, prior))
             _write(path, new)
-            _launch("bootstrap", domain, str(path))
+            _bootstrap(domain, path)
         for _ in range(60):
             if all(_responds(url, marker) and _listens(item[1], url)
                    for item, url, marker in zip(definitions, p["checks"], p["expect"])):
                 return f"Studio service {key} running at {oid}. Verified " + ", ".join(p["checks"])
             time.sleep(1)
         raise ServiceError("Studio health checks failed. Check the service logs in " + str(root))
-    except BaseException:
+    except BaseException as error:
         for path, job, prior in reversed(touched):
-            _launch("bootout", job, check=False)
-            if prior:
-                _write(path, prior)
-                _launch("bootstrap", domain, str(path), check=False)
-            else:
-                path.unlink(missing_ok=True)
+            try:
+                _launch("bootout", job, check=False)
+                if prior:
+                    _write(path, prior)
+                    _bootstrap(domain, path)
+                else:
+                    path.unlink(missing_ok=True)
+            except (OSError, ServiceError, subprocess.TimeoutExpired) as exc:
+                error.add_note(f"Could not restore {path.name}: {exc}")
         raise

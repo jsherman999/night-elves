@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from html import escape as e
 from pathlib import Path
-from . import db, pages, policy
+from . import db, pages, policy, resources
 
 DAYS = 14          # of the charts
 RUNS = 80          # model calls listed
@@ -132,6 +132,26 @@ box-shadow:0 4px 14px rgba(0,0,0,.18);display:none}
 .logs input{max-width:28em;margin-bottom:12px}
 .bar{display:flex;gap:6px 18px;align-items:center;flex-wrap:wrap}
 .services{margin-top:16px;padding:14px 18px}
+#bhose{scroll-margin-top:12px}
+#bhose .bar{justify-content:space-between;margin:24px 0 10px}
+#bhose h2{margin:0}
+.meters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+#bhose .tile{grid-column:auto;padding:14px;min-width:0;font-variant-numeric:tabular-nums}
+.meters svg{display:block;width:100%;height:44px;margin:8px 0}
+.meters .v{font-size:clamp(18px,3vw,23px)}
+#bhose details{margin-top:10px}
+#bhose summary{font-size:14px;color:var(--accent);font-weight:550}
+#bhose .hint{font-size:13px;margin:6px 0}
+#bhose .scroll{overflow:auto;max-height:20rem}
+@media(max-width:840px){.meters{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}}
+@media(max-width:620px){
+  #bhose table.d,#bhose tbody{display:block}
+  #bhose tr:first-child{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #bhose tr:not(:first-child){display:grid;grid-template-columns:1fr 1fr}
+  #bhose table.d td{text-align:left;padding:8px 12px}
+  #bhose td:first-child{grid-column:1/-1;font-weight:600;background:var(--raised)}
+  #bhose td[data-label]::before{content:attr(data-label);display:block;color:var(--mute);font-size:12px}
+}
 """
 
 JS = """
@@ -153,7 +173,23 @@ if(!p.dataset.all)p.dataset.all=p.textContent;
 p.textContent=q?p.dataset.all.split('\\n').filter(function(l){return l.toLowerCase().indexOf(q)>=0}).join('\\n'):p.dataset.all})}
 if(f){f.addEventListener('input',filt)}
 document.querySelectorAll('.logs pre').forEach(function(p){p.scrollTop=p.scrollHeight});
-setInterval(function(){if(document.hidden||(f&&f.value)||scrollY>80||document.querySelector('dialog[open]'))return;location.reload()},60000)})();
+setInterval(async function(){
+  if(document.hidden||(f&&f.value)||document.querySelector('dialog[open]'))return;
+  var panel=document.getElementById('bhose');
+  if(scrollY<=80&&!(panel&&panel.querySelector('details[open]')))return location.reload();
+  if(!panel||panel.getBoundingClientRect().bottom<0||panel.getBoundingClientRect().top>innerHeight)return;
+  try{
+    var r=await fetch('/dashboard?section=bhose',{cache:'no-store'});
+    if(!r.ok)return;
+    var next=new DOMParser().parseFromString(await r.text(),'text/html').getElementById('bhose');
+    if(!next)return;
+    var details=panel.querySelector('details'), scroller=panel.querySelector('.scroll');
+    if(details&&details.open&&next.querySelector('details'))next.querySelector('details').open=true;
+    panel.replaceWith(next);
+    var table=next.querySelector('.scroll');
+    if(scroller&&table)table.scrollTo(scroller.scrollLeft,scroller.scrollTop);
+  }catch(e){ /* Keep the timestamp of the last successful refresh. */ }
+},60000)})();
 """
 
 def _ping(url: str) -> bool:
@@ -321,6 +357,7 @@ def gather(cfg: dict, conn, now: datetime | None = None, ping=True) -> dict:
             "SELECT * FROM tasks WHERE status IN ('planning','running','review')").fetchall(),
         "tasks": tasks, "usage": db.usage(conn, [t["id"] for t in tasks]), "runs": runs,
         "running": run_in_progress(cfg), "services": services(cfg) if ping else [],
+        "bhose": resources.history(cfg, int(now.timestamp())),
         "logs": {n: tail(home / f"{n}.log") for n in LOGS},
         "items": items,
         "detail": {n: {"about": about(cfg, n, roles.get(n, [])), "roles": roles.get(n, []),
@@ -400,6 +437,74 @@ def chart(d: dict, key: str, title: str, sub: str, fmt, div: float = 1) -> str:
                    f'data-tip="{e(chr(10).join(l for l in lines if l))}" />')
     out.append("</svg>")
     return f"<div class='card chart'><h3>{e(title)}</h3><p>{e(sub)}</p>{''.join(out)}</div>"
+
+def _size(value):
+    if value is None:
+        return "—"
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if value < 1000 or unit == "TB":
+            return f"{value:.1f} {unit}" if value < 100 and unit != "B" else f"{value:.0f} {unit}"
+        value /= 1000
+
+
+def _meter(history, key, label, color, fmt):
+    latest, points = history["latest"], history["minutes"]
+    peak = max((p[key] for p in points if p[key] is not None), default=None)
+    value = latest[key] if history["status"] != "stale" else None
+    bars = []
+    for p in points:
+        if p[key] is None:
+            continue
+        minute = (history["as_of"] - p["at"]) // 60
+        if minute >= 60:
+            continue
+        height = max(1, round(40 * p[key] / (peak or 1)))
+        tip = f"{datetime.fromtimestamp(p['at']):%H:%M} · {fmt(p[key])}"
+        bars.append(f'<rect x="{(59 - minute) * 4}" y="{42 - height}" width="3" height="{height}" '
+                    f'rx="1" data-tip="{e(tip)}"/>')
+    note = f"Peak {fmt(peak)}" if peak is not None else "Waiting for samples"
+    return (f'<div class=tile><h3 class=k>{label}</h3><div class=v>{fmt(value) if value is not None else "—"}</div>'
+            f'<svg viewBox="0 0 240 44" preserveAspectRatio="none" role=img aria-label="{label}, last hour" '
+            f'fill="var(--s{color})"><path d="M0 43 H240" stroke="var(--line)"/>{"".join(bars)}</svg>'
+            f'<div class=s>{note}</div></div>')
+
+
+def resource_panel(history):
+    if not history:
+        return ""
+    status = history["status"]
+    label = {"connected": "Connected", "disconnected": "Feed disconnected", "waiting": "Waiting for samples",
+             "stale": "Samples overdue", "unavailable": "Stats unavailable"}[status]
+    color = "ok" if status == "connected" else "idle" if status == "waiting" else "no"
+    title = (f'<section id=bhose><div class=bar><h2>bhose resources</h2>'
+             f'<span class={color}>{label}</span></div>')
+    if not history["latest"]:
+        return title + '<p class=hint>Night Elves checks the Studio once a minute.</p></section>'
+    stamp = datetime.fromtimestamp(history["latest"]["at"])
+    meters = (_meter(history, "download_mbps", "Download", 1, lambda v: f"{v:.2f} Mbps")
+              + _meter(history, "write_bps", "Disk writes", 2, lambda v: _size(v) + "/s")
+              + _meter(history, "memory_bytes", "Memory", 3, _size)
+              + _meter(history, "db_bytes", "Database", 7, _size))
+    rows = []
+    for h in reversed(history["hours"]):
+        stamp_hour = datetime.fromtimestamp(h["at"])
+        def volume(key, seconds, label):
+            suffix = f'<span class=s2>{pages.duration(h[seconds])}</span>' if h[seconds] else ""
+            return f'<td class=n data-label="{label}">{_size(h[key])}{suffix}</td>'
+        rows.append(f'<tr><td>{stamp_hour:%a %H:%M}</td>'
+                    + volume("downloaded_bytes", "download_seconds", "Downloaded")
+                    + volume("written_bytes", "write_seconds", "Written")
+                    + f'<td class=n data-label="Peak memory">{_size(h["peak_memory_bytes"])}</td>'
+                    f'<td class=n data-label="Database">{_size(h["db_bytes"])}</td></tr>')
+    return (title + f'<p class=hint>Last hour · sampled every minute · updated {stamp:%a %H:%M:%S}</p>'
+            f'<div class=meters>{meters}</div><details><summary>Hourly usage · last 24 hours</summary>'
+            '<p class=hint>Totals cover the minutes shown. Missing samples and restarts leave gaps. '
+            'Downloads count feed messages and HTTP bodies. Memory and disk writes cover both bhose processes. '
+            'Database size includes the SQLite write-ahead log.</p>'
+            '<div class="card scroll"><table class=d><tr><th>Hour<th class=n>Downloaded<th class=n>Written'
+            '<th class=n>Peak memory<th class=n>Database</tr>' + "".join(rows)
+            + '</table></div></details></section>')
+
 
 def _money(v: float) -> str:
     return f"${v:,.2f}" if v >= 0.005 or v == 0 else "<$0.01"
@@ -510,6 +615,7 @@ def render(d: dict, links: bool = True, msg: str | None = None, tasks: bool = Tr
             f"<span><b class={'ok' if ok else 'no'}>{'✓ up' if ok else '✗ down'}</b> "
             f"{e(n)} <span class=idle>({e(what)})</span></span>" for n, what, ok in d["services"]) + "</p>")
 
+    body.append(resource_panel(d.get("bhose")))
     legend = "".join(f"<span><i class=sw style='background:var(--s{_slot(names, n)})'></i>{e(n)}</span>"
                      for n in names if any(n in d["daily"][day] for day in d["days"]))
     body.append(f"<h2>Model runs, last {DAYS} days</h2><div class=legend>{legend or 'Nothing has run yet.'}</div>"
@@ -645,4 +751,5 @@ def to_json(d: dict) -> str:
         "backends": d["backends"], "totals": d["by"],
         "daily": {str(day): cell for day, cell in d["daily"].items()},
         "services": [{"name": n, "what": w, "up": ok} for n, w, ok in d["services"]],
+        "bhose": d.get("bhose"),
     })

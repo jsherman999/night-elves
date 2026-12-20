@@ -413,6 +413,9 @@ for what the elves are doing and what it costs:
   today's subscription runs would have cost at API prices.
 - **Services:** whether the local model server, SearXNG and the browser reader
   answer.
+- **bhose resources** shows the last hour of download speed, disk writes,
+  memory and database size. Expand **Hourly usage** for the last 24 hours.
+  The web service samples once a minute, even with the dashboard closed.
 - **Model runs:** time, cost and calls per day for the last 14 days, by backend
   (hover or tap a day for its numbers).
 - **Backends:** whether each can run now and why not (its hours, its runs for
@@ -443,6 +446,19 @@ Local models cost nothing.
 
 It reloads each minute while it is in front and scrolled to the top.
 `/dashboard.json` gives the figures to a script with the bearer token.
+
+With a `[services.bhose]` profile, Night Elves polls `/api/stats` on the first
+configured loopback port. The `bhose` field includes the latest sample, minute
+readings and hourly totals. Downloads count Jetstream and HTTP payloads.
+macOS provides physical memory footprint and bytes written by the service and
+dashboard processes. The database figure includes the SQLite write-ahead log.
+Writes can far exceed net file growth as SQLite reuses pages.
+
+The sampler stores counters in `bhose-resources.sqlite3` beside the queue and
+keeps one day plus two minutes for rate calculations. Each interval counts
+toward the hour it ends in. Gaps over two minutes and changed process identities
+start a new baseline. A dash means the metric was unavailable. The first rates
+appear after two samples. No post content is copied into the history.
 
 ### Trusted Tailscale devices
 

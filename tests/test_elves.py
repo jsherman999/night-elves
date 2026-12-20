@@ -1442,8 +1442,12 @@ class DashboardTests(Base):
         with mock.patch.object(dash, "services", return_value=[("search", "SearXNG", False)]):
             main = start(web.make_handler(self.cfg, "s3cret-token-123456"))
             self.assertEqual(main("/dashboard")[0], 303)  # sign in first
+            panel = "/dashboard?section=bhose"
+            self.assertEqual(main(panel)[0], 303)
             self.assertEqual(main("/dashboard.json")[0], 401)
             cookie = main("/login", b"token=s3cret-token-123456", form)[2]["Set-Cookie"].split(";")[0]
+            self.cfg["services"] = {"bhose": {"checks": ["http://127.0.0.1:8787/api/health"]}}
+            self.assertIn("Waiting for samples", main(panel, headers={"Cookie": cookie})[1])
             code, page, _ = main("/dashboard", headers={"Cookie": cookie})
             self.assertEqual(code, 200)
             self.assertIn("✗ down", page)
@@ -1453,6 +1457,7 @@ class DashboardTests(Base):
             self.assertEqual((code, json.loads(body)["queue"]["queued"]), (200, 1))
 
             lan = start(web.make_view_handler(self.cfg, "view-token-1234"))
+            self.assertIn("View token", lan(panel)[1])
             self.assertIn("View token", lan("/")[1])
             self.assertIn("View token", lan("/dashboard")[1])
             # Loopback simulates the trusted LAN for this disposable server only.
@@ -1482,6 +1487,7 @@ class DashboardTests(Base):
             self.assertEqual(code, 303)
             self.assertNotIn("Secure", h["Set-Cookie"])  # this listener is plain http
             seen = h["Set-Cookie"].split(";")[0]
+            self.assertIn("Waiting for samples", lan(panel, headers={"Cookie": seen})[1])
             code, page, _ = lan("/dashboard", headers={"Cookie": seen})
             self.assertEqual(code, 200)
             self.assertIn("Sign out", page)

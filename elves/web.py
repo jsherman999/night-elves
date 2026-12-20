@@ -7,7 +7,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 import ipaddress, secrets, socket, sys, threading
-from . import artifacts, attachments, dash, db, github_app, guide, live, pages, policy, publish, releases, when, workflow
+from . import artifacts, attachments, dash, db, github_app, guide, live, pages, policy, publish, releases, resources, when, workflow
 
 MAX_BODY = 64 * 1024
 MAX_FIELD = 1024 * 1024  # a non-file field of a multipart upload (the prompt)
@@ -335,6 +335,10 @@ def make_handler(cfg: dict, token: str | None):
     registration_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
+        def _resource_panel(self):
+            data = resources.history(cfg, int(time.time()))
+            self._send(200, dash.resource_panel(data), HTML)
+
         def _trusted_phone(self):
             if not token or not _trusted_serve(cfg["web"], self.client_address[0],
                                                self.connection.getsockname()[0], self.headers):
@@ -645,6 +649,8 @@ def make_handler(cfg: dict, token: str | None):
                 as_json = u.path.endswith(".json")
                 if not (lan or trusted or (self._token_ok(None) if as_json else browser)):
                     return self._send(401, {"error": "unauthorized"}) if as_json else self._redirect("/")
+                if not as_json and parse_qs(u.query).get("section") == ["bhose"]:
+                    return self._resource_panel()
                 conn = db.connect(cfg["paths"]["db"])
                 try:
                     d = dash.gather(cfg, conn)
@@ -892,6 +898,8 @@ def make_view_handler(cfg: dict, token: str):
                 return self._send(404, "not found", "text/plain")
             if not direct and not self._signed_in():
                 return self._send(200, dash.login(), HTML)
+            if path == "/dashboard" and parse_qs(urlparse(self.path).query).get("section") == ["bhose"]:
+                return self._resource_panel()
             if path == "/workflow":
                 page = workflow.preview if parse_qs(urlparse(self.path).query).get("preview") == ["1"] else workflow.render
                 return self._send(200, page(cfg, links=False), HTML)
@@ -967,4 +975,7 @@ def serve(cfg: dict) -> None:
                   flush=True)
     addr = (cfg["web"]["host"], cfg["web"]["port"])
     print(f"night-elves intake on http://{addr[0]}:{addr[1]}")
-    ThreadingHTTPServer(addr, make_handler(cfg, token)).serve_forever()
+    with ThreadingHTTPServer(addr, make_handler(cfg, token)) as server:
+        if cfg.get("services", {}).get("bhose"):
+            threading.Thread(target=resources.monitor, args=(cfg,), name="bhose-metrics", daemon=True).start()
+        server.serve_forever()
