@@ -630,7 +630,7 @@ def make_handler(cfg: dict, token: str | None):
                     rows = db.list_tasks(conn, limit=300)
                     use = db.usage(conn, [t["id"] for t in [*rows, *(old or []),
                                                             *(t for t, _ in found or [])]])
-                    automatic = cfg["push"].get("prompt_targets") and (
+                    automatic = publishing["app"] and cfg["push"].get("prompt_targets") and (
                         cfg["push"].get("lan_prompt_targets") if lan else bool(token))
                     return self._send(200, pages.home(rows, msg, use, q, found, old, lan=lan,
                                                        automatic=automatic, trusted=trusted, **publishing), HTML)

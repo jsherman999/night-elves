@@ -19,7 +19,7 @@
       const tier = one('#tier');
       tier.value = 'agent';
       tier.dispatchEvent(new Event('change', {bubbles:true}));
-      status.textContent = 'Review the suggested target before submitting. Clear it to keep changes local.';
+      status.textContent = 'Check the repository and branch before submitting. This lookup only fills in the form.';
     } catch (error) {
       status.textContent = error.message;
     } finally {

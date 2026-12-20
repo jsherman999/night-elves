@@ -147,7 +147,7 @@ def settings(t=None):
 {'' if compact else clock}</div>{tier_help(tier)}</div>
 <div class=clock-note>{clock if compact else ''}<p class=hint id=clock-hint>For the nightly run, leave the time blank. You can also enter 2pm or 2026-12-20 07:05.</p></div>"""
 
-def push_field(lan=False, site="", app=False, tid=None):
+def push_field(lan=False, site="", app=False, tid=None, *, automatic=False):
     if lan:
         path = f"/t/{tid}" if tid else "/#new-task"
         where = f'<a href="{e(site.rstrip("/") + path)}">the main site</a>' if site else "the main site"
@@ -156,9 +156,16 @@ def push_field(lan=False, site="", app=False, tid=None):
 <a href=/github>GitHub App settings</a></p>
 <button type=button class=quiet id=suggest-push>Find repo and branch</button>
 <p class=hint role=status id=push-status></p>""" if app else ""
+    if automatic:
+        help_text = ("Optional. This target takes priority over a push instruction in the prompt. "
+                     "For local work, leave this blank and omit the push instruction.")
+    elif tid:
+        help_text = ("Saving an agent task with a target authorizes one push. "
+                     "Saving with a blank field clears permission.")
+    else:
+        help_text = "Enter a target to authorize one push for an agent task. Leave blank to keep changes local."
     return f"""<details class=permit><summary>Authorize a GitHub push</summary>{lookup}
-<label for=push_target>Saving or queueing an agent task with this target authorizes one push.
-Leave blank to keep changes local.</label>
+<label for=push_target>{help_text}</label>
 <input id=push_target name=push_target placeholder="owner/repo@branch" autocomplete=off></details>"""
 
 def duration(secs) -> str:
@@ -241,7 +248,7 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
 {text_field('prompt','Prompt',placeholder='What should the elves do?',required=True,rows=4,cap=10)}
 {text_field('criteria','Done when',placeholder='How should the result be checked?',rows=2,cap=6)}
 {settings()}
-{'<p class=hint>A direct instruction like “Push to owner/repo” authorizes one reviewed push to your repository. A link alone keeps the work local.</p>' if automatic else ''}
+{'<p class=hint>On Auto or Agent, “Push to owner/repo” authorizes one reviewed push to the default branch. A link alone gives no permission.</p>' if automatic else ''}
 <div id=override-option><label for=override-hours>
 <input type=checkbox id=override-hours name=override_hours value=1 aria-describedby=override-hint>
 Run now</label>
@@ -251,7 +258,7 @@ Run now</label>
 <div><label for=files>Attachments <span class=optional>(up to {attachments.MAX_FILES})</span></label>
 <input id=files name=files type=file multiple>
 <p class=hint>Use the agent tier for large files and archives. Images and PDFs need a vision model.</p></div>
-{push_field(lan and not automatic, site, app)}
+{push_field(lan and not automatic, site, app, automatic=automatic)}
 <button>Queue task</button></form></details>
 <div class=queue>
 <form method=get action=/ class=search role=search>
@@ -640,8 +647,10 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
             queue_push = ('<button name=queue_push value=1>Save and queue with push</button>'
                           '<button name=queue_push value=now>Run now with push</button>')
         if t["push_target"]:
-            permission = (f"<p class=alert>Push authorized for <code>{e(t['push_target'])}</code>. "
-                          "Saving or requeueing clears this permission unless you authorize it again.</p>")
+            action_hint = ("Run now keeps this permission." if status == "queued" else
+                           "A regular requeue clears this permission.")
+            permission = (f"<p class=msg role=status>Push authorized for <code>{e(t['push_target'])}</code>. "
+                          f"{action_hint} To keep permission when saving edits, enter the target below.</p>")
         main.append(f"""<form class=stack method=post action=/tasks/{tid} id=edit-task>
 <input type=hidden name=action value=save>
 <section class=card><h2>{icon('task')}Task details</h2><div class=fields>

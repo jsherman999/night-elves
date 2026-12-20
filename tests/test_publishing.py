@@ -343,6 +343,26 @@ class AppTest(Base):
             self.assertIsNone(db.get(conn, 1)["push_target"])
         self.assertEqual(self.request("/tasks", dict(prompt="hello", push_target="eve/demo@main"))[0], 400)
 
+    def test_push_form_distinguishes_new_task_from_edit_and_run_now(self):
+        self.enable_services()
+        self.serve(lan=True)
+        home = self.request("/")[1]
+        self.assertIn("omit the push instruction", home)
+        self.assertNotIn("Leave blank to keep changes local", home)
+        with patch.object(publish, "suggest") as suggest:
+            code, _, _ = self.request("/tasks", dict(prompt="Push to alice/demo@dev.", push_target=TARGET))
+            self.assertEqual(code, 201)
+            suggest.assert_not_called()
+        edit = self.request("/t/1")[1]
+        self.assertIn(f"class=msg role=status>Push authorized for <code>{TARGET}</code>", edit)
+        self.assertIn("Run now keeps this permission", edit)
+        self.assertIn("Saving with a blank field clears permission", edit)
+        with db.connect(self.cfg["paths"]["db"]) as conn:
+            self.assertEqual(self.request("/tasks/1", dict(action="now"))[0], 200)
+            self.assertEqual(db.get(conn, 1)["push_target"], TARGET)
+            self.assertEqual(self.request("/tasks/1", dict(action="save", push_target=""))[0], 200)
+            self.assertIsNone(db.get(conn, 1)["push_target"])
+
     def test_immediate_retry_from_failed_task(self):
         self.enable_services()
         tid = db.add_task(self.conn, "Build. Push to alice/demo and start it on the Studio.")
