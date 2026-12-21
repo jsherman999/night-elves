@@ -1,6 +1,38 @@
 // The forms and disclosures also work without JavaScript.
 (() => {
   const one = selector => document.querySelector(selector);
+  const local = one('#keep-local');
+  if (local) {
+    const target = one('#push_target'), form = local.form;
+    target.addEventListener('input', () => { if (target.value.trim()) local.checked = false; });
+    // Preserve the draft, files and destination when a preflight check rejects the request.
+    const error = document.createElement('p');
+    error.className = 'alert';
+    error.setAttribute('role','alert');
+    error.hidden = true;
+    local.closest('details').after(error);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (form.getAttribute('aria-busy') === 'true') return;
+      form.setAttribute('aria-busy','true');
+      error.hidden = true;
+      try {
+        const data = new FormData(form,event.submitter);
+        const body = form.id === 'edit-task' ? new URLSearchParams(data) : data;
+        const response = await fetch(form.action, {method:'POST',headers:{Accept:'application/json'},body});
+        const result = await response.json();
+        if (!response.ok) throw Error(result.message || result.error || 'Check the destination and try again.');
+        const dest = form.id === 'edit-task' ? location.pathname : '/';
+        location.assign(dest+'?m='+encodeURIComponent(result.message));
+      } catch (err) {
+        error.textContent = err.message;
+        error.hidden = false;
+        local.closest('details').open = true;
+        error.scrollIntoView({block:'center'});
+        form.removeAttribute('aria-busy');
+      }
+    });
+  }
   const suggest = one('#suggest-push');
   if (suggest) suggest.addEventListener('click', async () => {
     const status = one('#push-status'), target = one('#push_target'), prompt = one('#prompt');

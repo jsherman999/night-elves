@@ -406,6 +406,15 @@ class Night:
                 return self._publish(task["id"])
             finally:
                 self.stage(task["id"], None)
+        if (task["source"] in ("web", "cli") and publish.standing(self.cfg)
+                and not task["push_target"] and task["push_mode"] != "local"
+                and publish.requested(self.cfg, task["prompt"])):
+            if not db.claim(self.conn, task["id"], "running", task):
+                return "skipped"
+            reason = "Push requested without a destination. Enter owner/repo@branch or select Keep local."
+            db.update(self.conn, task["id"], status="failed", last_error=reason)
+            live.event(self.cfg, task["id"], reason)
+            return "failed"
         task = self.size_up(task)
         if task is None:
             return "skipped"
@@ -528,8 +537,8 @@ class Night:
                         re.search(r"(?im)^BLOCKED:[ \t]*PUSH_TARGET[ \t]*$", answer)):
                     # A different model cannot grant permission. Don't spend a second
                     # coding turn or report a skipped push as completed.
-                    reason = ("No push authorized. For a read-only task, omit PUSH. Otherwise "
-                              "authorize one owner/repo@branch on the agent task.")
+                    reason = ("No push authorized. Enter owner/repo@branch and run with push, "
+                              "or select Keep local.")
                     self._write_result(task, r.executor, answer, work, accepted=False, pushed=reason)
                     db.update(self.conn, tid, status="failed", last_error=reason, pending_review=None)
                     self.log(f"  #{tid} -> failed: {reason}")
@@ -935,6 +944,9 @@ class Night:
                 contract += ("\nThe host installs the approved Studio service from the reviewed commit "
                              "and verifies it after publication. Stop your test servers as usual. "
                              "Do not install a login service or mark the host steps incomplete.")
+        elif task["push_mode"] == "local":
+            contract += ("\n\nThe owner selected Keep local. This supersedes all previous push "
+                         "instructions. Finish and check the local work. Omit PUSH and never seek credentials.")
         else:
             contract += ("\n\nNo GitHub writes are authorized. Never seek credentials or attempt "
                          "a push. For local or read-only work omit PUSH. If a required push "

@@ -5,7 +5,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULTS = {
-    "jobs": {"panzer_war": False, "panzer_repair": False, "panzer_publish": False},
+    "jobs": {"panzer_war": False, "panzer_repair": False, "panzer_publish": False,
+             "night_elves_soak": ""},
     "paths": {"db": "~/.night-elves/queue.db", "results": "~/.night-elves/results",
               "work": "~/.night-elves/work",   # agent-tier tasks each get work/<id>/
               "attachments": "~/.night-elves/attachments"},  # a task's files: attachments/<id>/
@@ -135,6 +136,9 @@ def load(path: str | None = None) -> dict:
         raise ValueError("LAN prompt publishing requires push.prompt_targets")
     if cfg["push"]["prompt_targets"] and not cfg["push"]["github_app"]:
         raise ValueError("Prompt publishing requires the GitHub App")
+    if cfg["jobs"]["night_elves_soak"]:
+        from . import site_soak
+        site_soak.validate(cfg)
     if cfg["services"]:
         from . import studio
         studio.validate(cfg)

@@ -30,7 +30,9 @@ class ServiceError(ValueError):
 
 
 def request(cfg, prompt, target):
-    if publish._AMBIGUOUS.search(prompt) or not _START.search(prompt):
+    if (re.search(r"(?i)\b(?:not|never|no|don['’]?t|cannot|avoid|unless|if|without|"
+                  r"example|quote|instead|except|read[- ]only|dry[- ]run)\b|[?`]|^\s*>", prompt, re.M)
+            or not _START.search(prompt)):
         return None
     for key, profile in cfg.get("services", {}).items():
         if target == profile["target"]:

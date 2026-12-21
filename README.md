@@ -693,7 +693,7 @@ search terms and URLs. Public results are untrusted input.
   stops the coding process, records the work as failed, and preserves the
   workspace for manual retry. A website returning HTTP 403 alone does not
   trigger this cutoff. Supply usable sources or fix the access issue before
-  retrying. Reauthorize a push if needed.
+  retrying. Check the saved GitHub destination on the task.
 - **Work incomplete** means the agent reported unfinished work. A successful
   local demo or test cannot establish that an external integration works.
 - **Verification failed** means the independent CHECK ran and failed. Open
@@ -1153,31 +1153,32 @@ The runtime uses Node 26, scoped filesystem permissions, network access and a
 clean environment. A failed health check restores the previous launch definitions.
 Any configured Tailscale Serve route is managed separately.
 
-#### Approve one destination
+#### Choose a GitHub destination
 
-On the signed-in site, choose **Authorize a GitHub push** for an agent task.
-In App mode, **Find repo and branch** looks up the default branch for one
-repository named in the prompt. Check or adjust the target before submitting.
-You can also use `push_target` in authenticated JSON requests or the CLI.
+With the GitHub App and `push.prompt_targets = true`, ask directly in an
+Auto or Agent task, for example **Fix the tests in jsherman999/demo and
+push to main**. Auto switches to Agent for a push. Name one installed
+repository and optionally specify a branch with `owner/repo@branch`. The
+host checks App access and looks up the default branch when needed. If it
+cannot resolve a push request, the form keeps the draft and asks for a
+destination before the worker spends any model time. A link alone, a code
+example, previous results and model output grant no permission.
+
+Use **GitHub destination** to set the target explicitly, or select **Keep
+local** to skip publishing even if the instructions mention a push. A saved
+destination survives edits, retries and handoffs. Changing repositories
+requires updating the destination. Each new commit must pass checks and
+independent review. Use **Run now with push** to supply a missing target on
+a failed task and start another attempt. Direct LAN controls also need
+`push.lan_prompt_targets = true`. Both prompt settings default to off.
+
+The CLI accepts `--push-to` and `--keep-local`. The JSON API accepts
+`push_target` and `keep_local`. With automatic targeting off, **Authorize a
+GitHub push** is a one-time choice that must be renewed on edits and retries.
 
 ```sh
 elf add -t agent --push-to owner/repo@feature/example 'Fix the tests and commit the change'
 ```
-
-With the GitHub App and `push.prompt_targets = true`, a direct instruction
-such as **Push everything with a README to https://github.com/owner/repo.git**
-authorizes one reviewed push on a newly submitted Auto or Agent task. Use
-`owner/repo@branch` for a specific branch. The host verifies the owned repository
-and looks up its default branch. A link alone, attached text, previous results
-and model output grant no permission. If a request is ambiguous, use the
-explicit target field. Direct home LAN controls require the additional
-`push.lan_prompt_targets` switch. Both options default to off.
-
-Use **Run now with push** to give a failed task a new destination and run
-the next attempt immediately. Editing the prompt,
-criteria or tier clears permission unless the edit includes a new target.
-An ordinary requeue clears it too. For a failed or cancelled task that needs
-a new coding run, set the target and use **Save and queue with push**.
 
 The agent commits in a clean, full clone on the approved branch and reports
 `PUSH: <clone folder> <branch>`. App mode can also identify a single matching
@@ -1197,6 +1198,30 @@ Earlier blocked tasks without a reviewed snapshot need a new authorized run.
 Without authorization the agent works locally. An unauthorized `PUSH:` line
 or `BLOCKED: PUSH_TARGET` stops the task and preserves its files. Authorize
 each repository and branch separately.
+
+#### Night Elves browser soak
+
+On the Studio, install Chrome and Node, then run
+`npm ci --prefix e2e --ignore-scripts` in the editable source checkout.
+Enable App prompt targets and set the following option under `[jobs]`.
+
+```toml
+night_elves_soak = "jsherman999/night-elves-soak@main"
+```
+
+Use your configured GitHub owner. The repository name and branch are fixed.
+Restart the loopback web service. Its controller schedules a job at 1 AM
+Studio time and leaves the worker free to execute the test tasks. Cancel
+a queued occurrence to skip one night or clear the option and restart to
+disable it. A service interruption marks an active test failed to avoid
+repeating a push.
+
+The controller checks the queue, dashboard, workflow and logs in a phone-sized
+browser. It submits and reruns an Auto task, then requests a reviewed Agent
+commit updating only `soak.txt` in the dedicated repository. It checks the
+verified commit record and tests the configured Studio service endpoints.
+The task result records the steps, child IDs and first failure. Normal worker
+budgets and review rules apply. The test does not redeploy your services.
 
 ### Tools and network
 

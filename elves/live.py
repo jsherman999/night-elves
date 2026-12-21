@@ -127,7 +127,8 @@ def stage(t, release=None) -> dict | None:
             extra = {}
     else:
         return None
-    if t["tier"] == "job" or ("source" in keys and t["source"] == "panzer-repair"):
+    if ((t["tier"] == "job" and t["source"] != "night-elves-soak") or
+            ("source" in keys and t["source"] == "panzer-repair")):
         if status in ("failed", "done"):
             node = "game_" + status
         elif node not in GAME:

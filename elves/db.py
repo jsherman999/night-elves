@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   files TEXT,                                -- JSON [{name, kind, size}] in attachments/<id>/
   criteria TEXT,                             -- "done when": what the result must satisfy
   push_target TEXT,                          -- explicit GitHub owner/repo@branch, agent only
+  push_mode TEXT,                            -- standing, local, or NULL for legacy one-shot tasks
   studio_service TEXT,                       -- host profile, bound to approved repository
   publish_target TEXT,                       -- consumed destination of a reviewed commit
   publish_oid TEXT,
@@ -76,6 +77,7 @@ CREATE INDEX IF NOT EXISTS spend_ts ON spend(backend, ts);
 """
 TIERS = ("auto", "local", "frontier", "agent")  # 'job' is reserved for internal schedules
 REPAIR = "panzer-repair"
+UI_SOAK = "night-elves-soak"
 ACTIVE = ("planning", "running", "review")  # a run is working on it; hands off
 EDITABLE = ("queued", "failed", "cancelled")
 
@@ -92,7 +94,7 @@ def connect(path: str) -> sqlite3.Connection:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
     for col, kind in (("run_after", "TEXT"), ("images", "TEXT"), ("files", "TEXT"),
                       ("criteria", "TEXT"), ("session", "TEXT"),  # before 0.2/0.4/0.5/0.7
-                      ("push_target", "TEXT"), ("pending_review", "TEXT"), ("studio_service", "TEXT"),
+                      ("push_target", "TEXT"), ("push_mode", "TEXT"), ("pending_review", "TEXT"), ("studio_service", "TEXT"),
                       ("publish_target", "TEXT"), ("publish_oid", "TEXT"),
                       ("publish_stage", "TEXT"), ("publish_state", "TEXT"),
                       ("needs", "TEXT"), ("secs", "REAL"),
@@ -116,7 +118,7 @@ def connect(path: str) -> sqlite3.Connection:
 def add_task(conn, prompt: str, source="cli", priority=5, tier="auto", parent_id=None,
              run_after: str | None = None, files=(), on_insert=None, vision=False,
              criteria: str | None = None, push_target: str | None = None,
-             override_hours: bool = False, studio_service=None) -> int:
+             override_hours: bool = False, studio_service=None, push_mode=None) -> int:
     """on_insert(id) runs before the commit (attachments use it to move their files into
     place), so other connections never see the task without them. If it raises, nothing is
     added."""
@@ -130,10 +132,10 @@ def add_task(conn, prompt: str, source="cli", priority=5, tier="auto", parent_id
     try:
         cur = conn.execute(
             "INSERT INTO tasks (created_at, updated_at, source, prompt, priority, tier, parent_id,"
-            " run_after, files, criteria, push_target, override_hours, studio_service) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " run_after, files, criteria, push_target, override_hours, studio_service, push_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (now, now, source, prompt, int(priority), tier, parent_id, run_after,
              json.dumps(list(files)) if files else None, (criteria or "").strip() or None,
-             push.validate(push_target, tier), int(override_hours), studio_service))
+             push.validate(push_target, tier), int(override_hours), studio_service, push_mode))
         if on_insert:
             on_insert(cur.lastrowid)
     except BaseException:
@@ -200,12 +202,19 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         fields["priority"] = int(fields["priority"])
     if "criteria" in fields:
         fields["criteria"] = (fields["criteria"] or "").strip() or None
+    if (t["push_mode"] == "standing" and "push_target" not in fields
+            and {"prompt", "tier", "criteria"} & fields.keys()):
+        fields["push_target"] = t["push_target"] or t["publish_target"]
+        if fields.get("prompt", t["prompt"]) == t["prompt"]:
+            fields.setdefault("studio_service", t["studio_service"])
     if {"prompt", "tier", "criteria", "push_target"} & fields.keys():
         fields["pending_review"] = None
         fields.setdefault("studio_service", None)
         fields.update(publish_target=None, publish_oid=None, publish_stage=None, publish_state=None)
     if "push_target" in fields:
         fields["push_target"] = push.validate(fields["push_target"], fields.get("tier", t["tier"]))
+        if not fields["push_target"] and t["push_mode"] == "standing":
+            fields.setdefault("push_mode", "local")
     elif {"prompt", "criteria", "tier"} & fields.keys():
         fields["push_target"] = None
     if "prompt" in fields or "tier" in fields:
@@ -236,10 +245,14 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
 def cancel(conn, task_id: int) -> None:
     change(conn, task_id, ("queued", "failed"), status="cancelled")
 
-def requeue(conn, task_id: int) -> None:
+def requeue(conn, task_id: int, **fields) -> None:
     """Back into the queue with fresh attempts: for failed, cancelled or finished tasks."""
+    t = get(conn, task_id)
+    if t and t["push_mode"] == "standing" and "push_target" not in fields:
+        fields.update(push_target=t["push_target"] or t["publish_target"], studio_service=t["studio_service"])
+    fields.setdefault("push_target", None)
     change(conn, task_id, ("failed", "cancelled", "done"), status="queued", attempts=0, timeouts=0,
-           last_error=None, archived=0, budget_from=iso(), push_target=None)
+           last_error=None, feedback=None, archived=0, budget_from=iso(), **fields)
 
 def retry_publish(conn, task_id, target, oid):
     """An explicit reauthorization of one already reviewed snapshot, never a new coding turn."""
@@ -314,7 +327,7 @@ def claim(conn, task_id: int, status: str, expected=None) -> bool:
     """Start work on a task, unless it was cancelled or edited away since it was picked."""
     guard, values = "", []
     if expected is not None:
-        for col in ("prompt", "criteria", "tier", "priority", "run_after", "override_hours", "push_target",
+        for col in ("prompt", "criteria", "tier", "priority", "run_after", "override_hours", "push_target", "push_mode",
                     "publish_state", "publish_target", "publish_oid", "studio_service"):
             guard += f" AND {col} IS ?"
             values.append(expected[col])
@@ -335,9 +348,9 @@ def next_task(conn, skip=(), now: str | None = None, due_only=False):
     if due_only:
         where += " AND run_after IS NOT NULL"
     return conn.execute(
-        f"SELECT * FROM tasks WHERE status='queued' AND (run_after IS NULL OR run_after<=?) {where}"
+        f"SELECT * FROM tasks WHERE status='queued' AND source<>? AND (run_after IS NULL OR run_after<=?) {where}"
         " ORDER BY override_hours DESC, run_after IS NULL, priority, id LIMIT 1",
-        (now or iso(), *skip)).fetchone()
+        (UI_SOAK, now or iso(), *skip)).fetchone()
 
 def list_tasks(conn, status=None, limit=50, archived=None):
     """archived: True for only archived tasks, False for only the others, None for both."""
@@ -360,7 +373,7 @@ def requeue_stale(conn) -> int:
     conn.execute("UPDATE tasks SET stage=NULL WHERE stage IS NOT NULL AND status NOT IN "
                  "('planning','running','review')")
     cur = conn.execute("UPDATE tasks SET status='queued', updated_at=?, stage=NULL "
-                       "WHERE status IN ('planning','running','review')", (iso(),))
+                       "WHERE status IN ('planning','running','review') AND source<>?", (iso(), UI_SOAK))
     conn.commit()
     return cur.rowcount
 

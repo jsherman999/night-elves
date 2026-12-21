@@ -52,7 +52,9 @@ def main(argv=None) -> int:
     e.add_argument("-p", "--priority", type=int)
     e.add_argument("-t", "--tier", choices=db.TIERS)
     for parser in (a, e):
-        parser.add_argument("--push-to", metavar="OWNER/REPO@BRANCH",
+        publication = parser.add_mutually_exclusive_group()
+        publication.add_argument("--keep-local", action="store_true", help="skip GitHub publishing on this task")
+        publication.add_argument("--push-to", metavar="OWNER/REPO@BRANCH",
                             help="authorize one GitHub push for this agent task ('' clears it)")
     e.add_argument("--done-when", "--criteria", dest="criteria", metavar="TEXT",
                    help="what the result must satisfy ('' clears it)")
@@ -101,7 +103,7 @@ def main(argv=None) -> int:
                       criteria=args.criteria, push_target=args.push_to, override_hours=args.override_hours)
             refs = attachments.parse_refs(args.refs)
             if args.source == "cli":
-                publish.intake(cfg, text, kw)
+                publish.intake(cfg, text, kw, local=args.keep_local)
             with attachments.Staged(cfg) as staged:
                 for f in args.files:
                     staged.add_path(f)
@@ -144,7 +146,11 @@ def main(argv=None) -> int:
     elif args.cmd in ("retry", "cancel", "edit"):
         try:
             if args.cmd == "retry":
-                db.requeue(conn, args.id)
+                fields = {}
+                t = db.get(conn, args.id)
+                if t:
+                    publish.revise(cfg, t, fields, retry=True)
+                db.requeue(conn, args.id, **fields)
                 print(f"requeued #{args.id}")
             elif args.cmd == "cancel":
                 for tid in args.id:
@@ -154,6 +160,8 @@ def main(argv=None) -> int:
                 fields = {k: v for k, v in (("priority", args.priority), ("tier", args.tier),
                                             ("criteria", args.criteria),
                                             ("push_target", args.push_to)) if v is not None}
+                if args.keep_local:
+                    fields["push_target"] = ""
                 if args.prompt is not None:
                     fields["prompt"] = sys.stdin.read() if args.prompt == "-" else args.prompt
                 if args.override_hours or args.now:
@@ -171,6 +179,9 @@ def main(argv=None) -> int:
                     return 2
                 if fields.get("push_target") and cfg["push"].get("github_app"):
                     publish.destination(cfg, fields["push_target"])
+                t = db.get(conn, args.id)
+                if t:
+                    publish.revise(cfg, t, fields, local=args.keep_local or args.push_to == "")
                 db.change(conn, args.id, vision=attachments.local_vision(cfg), **fields)
                 print(describe(db.get(conn, args.id)))
         except (LookupError, ValueError) as e:

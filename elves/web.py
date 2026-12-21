@@ -200,7 +200,7 @@ def live_json(cfg: dict, conn, tid: int, query: dict) -> dict | None:
     return {"id": tid, "status": t["status"], "stage": where, "text": text, "next": nxt,
             "skipped": skipped}
 
-def act(cfg: dict, conn, tid: int, d: dict) -> str:
+def act(cfg: dict, conn, tid: int, d: dict, *, trusted=True) -> str:
     """One change to a task from the web: save, now, override_hours, cancel, retry, archive,
     unarchive, resubmit (put it back with more instructions) or guide (ask a frontier model
     what those instructions should be)."""
@@ -230,9 +230,13 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
         now = datetime.now()
         prompt = (f"{t['prompt'].rstrip()}\n\nMore instructions, added {now:%b} {now.day} "
                   f"{now:%H:%M}:\n{extra}")
+        fields = dict(prompt=prompt, vision=attachments.local_vision(cfg))
+        if trusted:
+            publish.revise(cfg, t, fields, retry=t["status"] != "queued")
         if t["status"] != "queued":
-            db.requeue(conn, tid)  # refuses a task that a run is working on
-        db.change(conn, tid, ("queued",), vision=attachments.local_vision(cfg), prompt=prompt)
+            db.requeue(conn, tid, **fields)
+        else:
+            db.change(conn, tid, ("queued",), **fields)
         guide.clear(cfg, tid)
         return (f"#{tid} is in the queue with your instructions added; it runs tonight, or "
                 "press Run now")
@@ -240,8 +244,13 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
         db.cancel(conn, tid)
         return f"Cancelled #{tid}"
     if action == "retry":
-        db.requeue(conn, tid)
-        return f"#{tid} is back in the queue"
+        fields = {}
+        t = db.get(conn, tid)
+        if t and trusted:
+            publish.revise(cfg, t, fields, retry=True)
+        db.requeue(conn, tid, **fields)
+        target = fields.get("push_target")
+        return f"#{tid} is back in the queue" + (f" with push to {target}" if target else "")
     if action in ("archive", "unarchive"):
         db.archive(conn, tid, action == "archive")
         return (f"Archived #{tid}; its result is kept and can still be searched and used"
@@ -261,17 +270,22 @@ def act(cfg: dict, conn, tid: int, d: dict) -> str:
             raise ValueError("priority must be a number 1-9") from None
     if "at" in d:
         fields["run_after"] = run_after(str(d["at"] or "").strip() or None)
-    if d.get("queue_push"):
-        current = db.get(conn, tid)
-        if current is None:
-            raise LookupError(f"no task #{tid}")
+    current = db.get(conn, tid)
+    if current is None:
+        raise LookupError(f"no task #{tid}")
+    if trusted and publish.standing(cfg):
+        local = d.get("keep_local") in ("1", True)
+        publish.revise(cfg, current, fields, local=local, retry=bool(d.get("queue_push")),
+                       automatic=d.get("push_options") == "1" or d.get("keep_local") is False)
+    elif d.get("queue_push"):
         publish.intake(cfg, fields.get("prompt", current["prompt"]), fields)
+    if d.get("queue_push"):
         if not fields.get("push_target") or not cfg["push"].get("github_app"):
             raise ValueError("Choose one GitHub push target before queueing.")
         if d.get("queue_push") == "now":
             fields.update(run_after=None, override_hours=True)
         db.change(conn, tid, ("failed", "cancelled"), vision=attachments.local_vision(cfg),
-                  status="queued", attempts=0, timeouts=0, last_error=None, archived=0,
+                  status="queued", attempts=0, timeouts=0, last_error=None, feedback=None, archived=0,
                   budget_from=db.iso(), **fields)
         return f"Queued #{tid} with one approved push to {fields['push_target']}."
     if not fields:
@@ -689,7 +703,8 @@ def make_handler(cfg: dict, token: str | None):
                           and f.size <= artifacts.MAX_IMAGE][:24] if listing else [])
                 return self._send(200, pages.task(
                     t, self._result(t), msg, raw, shots, use, task_detail(cfg, conn, t),
-                    guide.read(cfg, t["id"]), listing=listing, lan=lan and not lan_push, **publishing), HTML)
+                    guide.read(cfg, t["id"]), listing=listing, lan=lan and not lan_push,
+                    automatic=publish.standing(cfg, lan) and (lan or bool(token)), **publishing), HTML)
             finally:
                 conn.close()
 
@@ -752,7 +767,7 @@ def make_handler(cfg: dict, token: str | None):
                                   priority=int(d.get("priority") or priority),
                                   criteria=str(d.get("criteria") or ""), push_target=d.get("push_target"))
                         if token or lan:
-                            publish.intake(cfg, text, kw, lan=lan)
+                            publish.intake(cfg, text, kw, lan=lan, local=d.get("keep_local") in ("1", True))
                         tid, nfiles = queue(cfg, conn, text, staged, refs, **kw)
                     except (ValueError, OSError) as e:
                         if self._wants_json():
@@ -775,7 +790,7 @@ def make_handler(cfg: dict, token: str | None):
                         return self._redirect("/?m=" + quote(msg))
                     return self._send(201, {"id": tid, "status": "queued", "run_after": after,
                                             "files": nfiles, "message": msg,
-                                            "push_target": kw.get("push_target"),
+                                            "push_target": kw.get("push_target") or None,
                                             "studio_service": kw.get("studio_service")})
                 if m and m.group(1) == "tasks":
                     if not lan and not self._authed(d.get("token")):
@@ -786,9 +801,9 @@ def make_handler(cfg: dict, token: str | None):
                             # Serialize the permission check with the edit on this connection.
                             conn.execute("BEGIN IMMEDIATE")
                             t = db.get(conn, tid)
-                            if t and (t["push_target"] or t["publish_state"] and t["publish_state"] != "verified"):
+                            if t and (t["push_target"] or t["publish_state"] or t["push_mode"] == "standing"):
                                 return self._send(403, {"error": "Open this task on the signed-in site."})
-                        msg, code = act(cfg, conn, tid, d), 200
+                        msg, code = act(cfg, conn, tid, d, trusted=local_push or (not lan and bool(token))), 200
                     except LookupError as e:
                         msg, code = str(e).strip("'\""), 404
                     except ValueError as e:
@@ -976,6 +991,11 @@ def serve(cfg: dict) -> None:
     addr = (cfg["web"]["host"], cfg["web"]["port"])
     print(f"night-elves intake on http://{addr[0]}:{addr[1]}")
     with ThreadingHTTPServer(addr, make_handler(cfg, token)) as server:
+        if cfg["jobs"].get("night_elves_soak"):
+            from . import site_soak
+            session = hmac.new(token.encode(), b"night-elves web session", hashlib.sha256).hexdigest()
+            threading.Thread(target=site_soak.monitor, args=(cfg, COOKIE, session),
+                             name="night-elves-soak", daemon=True).start()
         if cfg.get("services", {}).get("bhose"):
             threading.Thread(target=resources.monitor, args=(cfg,), name="bhose-metrics", daemon=True).start()
         server.serve_forever()

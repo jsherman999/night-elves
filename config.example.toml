@@ -8,6 +8,8 @@ work = "~/.night-elves/work"     # agent-tier workspaces, one folder per task
 attachments = "~/.night-elves/attachments"  # files sent with a task, one folder per task
 
 [jobs]
+# Set to "owner/night-elves-soak@main" to run the independent 01:00 browser test.
+night_elves_soak = ""
 panzer_war = false  # 100 local bot games at 01:00 every night (macOS, Node 26)
 panzer_repair = false  # queue local patches for reproducible bugs (see README for test tools)
 panzer_publish = false  # opt in to reviewed repairs on jsherman999/panzer-war@main and verify Pages

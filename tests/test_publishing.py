@@ -306,11 +306,12 @@ class AppTest(Base):
     def test_prompt_must_contain_direct_owned_instruction(self):
         self.enable_services()
         for text in ("Read https://github.com/alice/demo", "Don't push to alice/demo",
-                     "Can you push to alice/demo?", "Push to alice/demo or alice/other",
+                     "How do I push to alice/demo?", "Push to alice/demo or alice/other",
                      "Push to eve/demo", "Never push to alice/demo", "Example: push to alice/demo",
                      "Push to https://github.com/alice/demo/issues/1", "Push to alice/demo on branch test",
                      "Push to alice/demo and push to alice/other", "Read alice/other. Push to alice/demo",
-                     "Push to alice/demo.evil.com/path", "Run a dry run and push to alice/demo"):
+                     "Push to alice/demo.evil.com/path", "Run a dry run and push to alice/demo",
+                     "Push to alice/demo on feature/new", "Push to alice/demo if I approve"):
             with self.subTest(text=text):
                 self.assertIsNone(publish.instruction(self.cfg, text))
         with patch.object(publish, "suggest", return_value="alice/demo@stable") as suggest:
@@ -340,28 +341,105 @@ class AppTest(Base):
             self.assertEqual(self.request("/tasks/1", {"action": "override_hours"})[0], 200)
             db.change(conn, 1, prompt="new instructions")
             self.assertIsNone(db.get(conn, 1)["studio_service"])
-            self.assertIsNone(db.get(conn, 1)["push_target"])
+            self.assertEqual(db.get(conn, 1)["push_target"], TARGET)
         self.assertEqual(self.request("/tasks", dict(prompt="hello", push_target="eve/demo@main"))[0], 400)
 
     def test_push_form_distinguishes_new_task_from_edit_and_run_now(self):
         self.enable_services()
         self.serve(lan=True)
         home = self.request("/")[1]
-        self.assertIn("omit the push instruction", home)
+        self.assertIn("Keep local", home)
         self.assertNotIn("Leave blank to keep changes local", home)
-        with patch.object(publish, "suggest") as suggest:
+        with patch.object(publish, "suggest") as suggest, patch.object(github_app, "installation"):
             code, _, _ = self.request("/tasks", dict(prompt="Push to alice/demo@dev.", push_target=TARGET))
             self.assertEqual(code, 201)
             suggest.assert_not_called()
         edit = self.request("/t/1")[1]
-        self.assertIn(f"class=msg role=status>Push authorized for <code>{TARGET}</code>", edit)
-        self.assertIn("Run now keeps this permission", edit)
-        self.assertIn("Saving with a blank field clears permission", edit)
+        self.assertIn(f'push_target value="{TARGET}"', edit)
+        self.assertIn("retries keep this destination", edit)
         with db.connect(self.cfg["paths"]["db"]) as conn:
             self.assertEqual(self.request("/tasks/1", dict(action="now"))[0], 200)
             self.assertEqual(db.get(conn, 1)["push_target"], TARGET)
-            self.assertEqual(self.request("/tasks/1", dict(action="save", push_target=""))[0], 200)
+            with patch.object(github_app, "installation"):
+                self.assertEqual(self.request("/tasks/1", dict(action="save", push_target=""))[0], 200)
+                self.assertEqual(db.get(conn, 1)["push_target"], TARGET)
+            self.assertEqual(self.request("/tasks/1", dict(action="save", keep_local=True))[0], 200)
             self.assertIsNone(db.get(conn, 1)["push_target"])
+            self.assertEqual(db.get(conn, 1)["push_mode"], "local")
+            self.assertIn("name=push_options", self.request("/t/1")[1])
+            with patch.object(publish, "suggest", return_value=TARGET):
+                self.assertEqual(self.request("/tasks/1", dict(action="save", push_options="1", push_target=""))[0], 200)
+            self.assertEqual(db.get(conn, 1)["push_target"], "alice/demo@dev")
+
+    def test_real_soak_phrasings_and_repository_context(self):
+        self.enable_services()
+        for prompt in (
+            "Build a CLI. Push it to alice/demo.",
+            "Build a CLI and push to https://github.com/alice/demo",
+            "Push everything with a readme to https://github.com/alice/demo.git and start the app running on the mac studio when done",
+            "Build a CLI. Push the result to https://github.com/alice/demo when done.",
+            "Build a CLI. Push to alice/demo once the tests pass.",
+            "Build a CLI. Push to alice/demo if the tests pass.",
+            "Do not touch other repos. Push to alice/demo.",
+            "Build a CLI with no dependencies. Push to alice/demo.",
+            "Fix the bug in https://github.com/alice/demo and push to alice/demo.",
+            "Why is the build slow? Fix it and push to alice/demo.",
+            "Build a CLI. Commit and push to alice/demo.",
+            "Build a CLI. Push to alice/demo, then report.",
+            "Build a CLI. Push it to my repo alice/demo.",
+            "Build a CLI, run `npm test`, then push to alice/demo.",
+            "Can you push to alice/demo?",
+            "Push to `alice/demo`.",
+            "Push to demo.", "Update alice/demo without breaking it, then push.",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(publish.instruction(self.cfg, prompt), ("demo", None))
+        self.assertEqual(publish.instruction(self.cfg, "Update alice/demo. Push to main."), ("demo", "main"))
+        for prompt in ('Do not push to alice/demo.', 'Explain how to push to alice/demo.',
+                       'The example is "Push to alice/demo".', 'Implement push notifications in alice/demo.',
+                       'Read alice/demo. Do not push.', 'Read the commands: `push to alice/demo`'):
+            self.assertFalse(publish.requested(self.cfg, prompt))
+
+    def test_missing_or_ambiguous_target_stops_before_queue_or_model(self):
+        self.enable_services()
+        self.serve(lan=True)
+        for text in ("Push to GitHub.", "Push to main", "Build it, then push.", "Push to alice/a or alice/b.",
+                     "Exercise immediate Auto and Agent runs, explicit pushes to my alice repositories.",
+                     "Push to eve/demo"):
+            self.assertEqual(self.request("/tasks", {"prompt": text})[0], 400, text)
+        with patch.object(github_app, "installation", side_effect=github_app.AppError("no access")):
+            self.assertEqual(self.request("/tasks", {"prompt": "Build", "push_target": TARGET})[0], 400)
+        with db.connect(self.cfg["paths"]["db"]) as conn:
+            self.assertFalse(db.list_tasks(conn))
+        tid = db.add_task(self.conn, "Fix and push to main", tier="agent")
+        self.night(4).run(max_tasks=1)
+        self.assertIn("without a destination", db.get(self.conn, tid)["last_error"])
+        self.assertFalse(self.conn.execute("SELECT 1 FROM spend").fetchall())
+
+    def test_standing_target_survives_edit_retry_and_publication_until_removed(self):
+        self.enable_services()
+        target = "alice/demo@feature/test"
+        tid = db.add_task(self.conn, "Build", tier="agent", push_target=target)
+        edit = lambda **fields: web.act(self.cfg, self.conn, tid, fields)
+        with patch.object(github_app, "installation"):
+            edit(prompt="Build the application", push_target="")
+            db.update(self.conn, tid, status="failed", pending_review="untrusted old review")
+            edit(action="retry")
+            t = db.get(self.conn, tid)
+            self.assertEqual((t["push_target"], t["push_mode"], t["pending_review"]), (target, "standing", None))
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                edit(prompt="Push to alice/other")
+            db.update(self.conn, tid, status="done", push_target=None, publish_target=target,
+                      publish_oid="f"*40, publish_state="verified")
+            edit(action="retry")
+            self.assertEqual(db.get(self.conn, tid)["push_target"], target)
+            self.assertIsNone(db.get(self.conn, tid)["publish_state"])
+            edit(action="resubmit", extra="Cover edge cases")
+            self.assertEqual(db.get(self.conn, tid)["push_target"], target)
+            edit(keep_local=True)
+            db.cancel(self.conn, tid)
+            edit(action="retry")
+            self.assertIsNone(db.get(self.conn, tid)["push_target"])
 
     def test_immediate_retry_from_failed_task(self):
         self.enable_services()

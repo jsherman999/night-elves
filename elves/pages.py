@@ -147,7 +147,7 @@ def settings(t=None):
 {'' if compact else clock}</div>{tier_help(tier)}</div>
 <div class=clock-note>{clock if compact else ''}<p class=hint id=clock-hint>For the nightly run, leave the time blank. You can also enter 2pm or 2026-12-20 07:05.</p></div>"""
 
-def push_field(lan=False, site="", app=False, tid=None, *, automatic=False):
+def push_field(lan=False, site="", app=False, tid=None, *, automatic=False, target="", local=False):
     if lan:
         path = f"/t/{tid}" if tid else "/#new-task"
         where = f'<a href="{e(site.rstrip("/") + path)}">the main site</a>' if site else "the main site"
@@ -156,17 +156,21 @@ def push_field(lan=False, site="", app=False, tid=None, *, automatic=False):
 <a href=/github>GitHub App settings</a></p>
 <button type=button class=quiet id=suggest-push>Find repo and branch</button>
 <p class=hint role=status id=push-status></p>""" if app else ""
+    choice = ""
     if automatic:
-        help_text = ("Optional. This target takes priority over a push instruction in the prompt. "
-                     "For local work, leave this blank and omit the push instruction.")
+        help_text = ("An explicit destination takes priority. Night Elves keeps it across edits and retries. "
+                     "Each push requires tests and independent review.")
+        choice = ('<input type=hidden name=push_options value=1>'
+                  '<label><input type=checkbox name=keep_local id=keep-local value=1'
+                  + (' checked' if local else '') + '> Keep local · skip GitHub publishing</label>')
     elif tid:
         help_text = ("Saving an agent task with a target authorizes one push. "
                      "Saving with a blank field clears permission.")
     else:
         help_text = "Enter a target to authorize one push for an agent task. Leave blank to keep changes local."
-    return f"""<details class=permit><summary>Authorize a GitHub push</summary>{lookup}
+    return f"""<details class=permit{' open' if target or local else ''}><summary>{'GitHub destination' if automatic else 'Authorize a GitHub push'}</summary>{lookup}
 <label for=push_target>{help_text}</label>
-<input id=push_target name=push_target placeholder="owner/repo@branch" autocomplete=off></details>"""
+<input id=push_target name=push_target value="{e(target or '')}" placeholder="owner/repo@branch" autocomplete=off>{choice}</details>"""
 
 def duration(secs) -> str:
     if secs is None:
@@ -248,7 +252,7 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
 {text_field('prompt','Prompt',placeholder='What should the elves do?',required=True,rows=4,cap=10)}
 {text_field('criteria','Done when',placeholder='How should the result be checked?',rows=2,cap=6)}
 {settings()}
-{'<p class=hint>On Auto or Agent, “Push to owner/repo” authorizes one reviewed push to the default branch. A link alone gives no permission.</p>' if automatic else ''}
+{'<p class=hint>Auto and Agent recognize “Push to owner/repo”. A link alone keeps the work local. Use GitHub destination to choose a branch or stay local.</p>' if automatic else ''}
 <div id=override-option><label for=override-hours>
 <input type=checkbox id=override-hours name=override_hours value=1 aria-describedby=override-hint>
 Run now</label>
@@ -507,7 +511,8 @@ def diff_page(tid, base, head, patch):
 
 def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots=(),
          usage=None, detail: dict | None = None, guide: dict | None = None,
-         readonly: bool = False, elsewhere: str = "", listing=None, lan=False, site="", app=False) -> str:
+         readonly: bool = False, elsewhere: str = "", listing=None, lan=False, site="", app=False,
+         automatic=False) -> str:
     """One task: what it is, what to do with it, how its runs went, and its result. On a wide
     screen the attachments, run record and follow-up actions sit to the right of the task.
     On smaller screens those sections follow the result.
@@ -521,7 +526,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
     release = (detail or {}).get("release")
     keys = t.keys()
     publication = t["publish_state"] if "publish_state" in keys else None
-    if lan and (t["push_target"] or publication and publication != "verified"):
+    if lan and (t["push_target"] or publication or t["push_mode"] == "standing"):
         readonly, elsewhere = True, site
 
     def button(action, label, cls="", confirm=None):
@@ -648,7 +653,11 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         if app and not lan and status in ("failed", "cancelled"):
             queue_push = ('<button name=queue_push value=1>Save and queue with push</button>'
                           '<button name=queue_push value=now>Run now with push</button>')
-        if t["push_target"]:
+        saved = (t["push_target"] or t["publish_target"]) if automatic else None
+        if saved:
+            permission = (f"<p class=msg role=status>Push to <code>{e(saved)}</code>. "
+                          "Run now and retries keep this destination. Select Keep local to remove it.</p>")
+        elif t["push_target"]:
             action_hint = ("Run now keeps this permission." if status == "queued" else
                            "A regular requeue clears this permission.")
             permission = (f"<p class=msg role=status>Push authorized for <code>{e(t['push_target'])}</code>. "
@@ -660,7 +669,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 {text_field('criteria','Done when',t['criteria'],placeholder='How should the result be checked?',cap=9)}
 </div></section>
 <section class=card><h2>{icon('settings')}Run settings</h2><div class=fields>
-{settings(t)}{permission}{push_field(lan, site, app, tid)}
+{settings(t)}{permission}{push_field(lan, site, app, tid, automatic=automatic, target=saved, local=t["push_mode"] == "local")}
 <div class=actions><span class=hint hidden>Unsaved changes</span>
 <button class=quiet type=reset hidden>Discard</button><button>Save changes</button>{queue_push}</div>
 </div></section></form>""")
@@ -682,7 +691,11 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
             files = (f"<div class=imgs>{''.join(images)}</div>" if images else "") + "".join(links)
         side.append(f"<section class=card><h2>{icon('clip')}Attachments</h2>{files}</section>")
 
-    if job:
+    if job and t["source"] == db.UI_SOAK:
+        side.append("<section class=card><h2>Night Elves browser soak</h2><p>Runs at 01:00 Studio time. "
+                    "A separate controller tests the phone interface, retries and a reviewed push to the "
+                    "dedicated test repository. Skipping one night leaves later nights scheduled.</p></section>")
+    elif job:
         side.append("<section class=card><h2>Nightly job</h2><p>100 bot games at 01:00 local time. "
                     "Each night has its own result. Skipping a night leaves later nights scheduled. "
                     "The games use no model calls. Any coding repairs run as separate tasks.</p></section>")

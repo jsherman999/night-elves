@@ -2,7 +2,7 @@
 from __future__ import annotations
 import base64, os, re, shlex, shutil, stat, subprocess, tempfile
 from pathlib import Path
-from . import github_app, push, verify
+from . import github_app, intent, push, verify
 
 class PublishError(ValueError):
     """A publish failure safe for the web UI."""
@@ -34,7 +34,7 @@ def suggest(cfg, prompt):
     name = matches.pop()
     destination(cfg, f"{login}/{name}@main")
     # Only query the configured GitHub account. Do not publish or store anything.
-    token = github_app.token(cfg, name, metadata_only=True) if github_app.path().exists() else None
+    token = github_app.token(cfg, name, metadata_only=True) if standing(cfg) or github_app.path().exists() else None
     result = github_app.api(f"/repos/{login}/{name}", token)
     if result.get("full_name", "").lower() != f"{login}/{name}".lower():
         raise PublishError("GitHub could not confirm this repository.")
@@ -175,59 +175,82 @@ def send(cfg, target, oid, saved):
         raise PublishError("Could not verify the reviewed commit on GitHub. Retry to confirm the branch.")
     return f"Pushed and verified {target} at {oid}."
 
-# Only a direct imperative in the submitted text is authority. Never inspect files,
-# pasted code, transcripts, agent responses or saved results for authorization.
-_DIRECT = re.compile(
-    r"(?im)(?:^|[.!;]\s+|\b(?:and|then)\s+)[ \t]*(?:please\s+)?push\s+"
-    r"(?:(?:the|my|all|these|your|this|it|app|code|work|project|everything|changes|fix|fixes|"
-    r"commits?|results?|files?|with|a|readme(?:\.md)?)\s+){0,10}to\s+"
-    r"(?:(?:https://)?github\.com/|git@github\.com:)?"
-    r"(?P<owner>[a-z0-9-]+)/(?P<repo>[a-z0-9_][a-z0-9._-]*?)"
-    r"(?:@(?P<branch>[a-z0-9_][a-z0-9._/-]*?))?/?"
-    r"(?=[.,!;]?(?:[ \t]*(?:$|\n)|\s+(?:and|then)\s)|[.!;]\s)")
-_AMBIGUOUS = re.compile(r"(?i)\b(?:not|never|no|don['’]?t|cannot|avoid|unless|if|without|"
-                        r"example|quote|instead|except|read[- ]only|dry[- ]run)\b|[?`]|^\s*>", re.M)
-
-
 def instruction(cfg, text):
-    """Return an unambiguous owned repo and optional exact branch, without network I/O."""
-    if _AMBIGUOUS.search(text) or len(re.findall(r"\bpush\b", text, re.I)) != 1:
-        return None
-    m = _DIRECT.search(text)
-    if not m or m["owner"].lower() != github_app.owner(cfg).lower():
-        return None
-    name = m["repo"].removesuffix(".git")
-    # Exclude other named GitHub targets, including a source repository.
-    for owner, repo in REPO.findall(text):
-        if (owner.lower() != m["owner"].lower()
-                or repo.rstrip(".").removesuffix(".git").lower() != name.lower()):
-            if owner.lower() == m["owner"].lower() or re.search(
-                    r"(?i)github\.com[/:]" + re.escape(owner + "/" + repo), text):
-                return None
-    if re.search(r"(?i)\b(branch|pull request|fork)\b", text) and not m["branch"]:
-        return None
-    return name, m["branch"]
+    """Only submitted text can request publication. No model output or attachment is authority."""
+    return intent.resolve(github_app.owner(cfg), text)[1]
 
 
-def intake(cfg, text, fields, *, lan=False):
-    """Apply the Studio's opt-in policy at intake only. Manual authorization takes precedence."""
+def requested(cfg, text):
+    return intent.resolve(github_app.owner(cfg), text)[0]
+
+
+def standing(cfg, lan=False):
     settings = cfg["push"]
-    if not settings.get("github_app") or fields.get("tier", "auto") not in ("agent", "auto"):
+    return bool(settings.get("github_app") and settings.get("prompt_targets")
+                and (not lan or settings.get("lan_prompt_targets")))
+
+
+def intake(cfg, text, fields, *, lan=False, local=False):
+    """Resolve and check the destination before any work is queued."""
+    if not cfg["push"].get("github_app") or (lan and not cfg["push"].get("lan_prompt_targets")):
         return
     target = fields.get("push_target")
-    if lan and not settings.get("lan_prompt_targets"):
+    keep = standing(cfg, lan)
+    if local:
+        fields.update(push_target=None, push_mode="local", studio_service=None)
         return
-    if not target and settings.get("prompt_targets"):
-        found = instruction(cfg, text)
+    if keep and not target:
+        requested, found = intent.resolve(github_app.owner(cfg), text)
+        if requested and not found:
+            raise PublishError("Push requested. Enter one GitHub destination as owner/repo@branch or select Keep local.")
         if found:
             name, branch = found
             confirmed = suggest(cfg, f"{github_app.owner(cfg)}/{name}")
             target = confirmed if not branch else confirmed.split("@")[0] + "@" + branch
+    elif keep and target:
+        name, _ = destination(cfg, target)
+        github_app.installation(cfg, name)
     if target:
         destination(cfg, target)
+        if fields.get("tier", "auto") not in ("auto", "agent"):
+            raise PublishError("A GitHub push requires Auto or Agent. Choose Keep local to skip publishing.")
         fields.update(tier="agent", push_target=target)
+        if keep:
+            fields["push_mode"] = "standing"
         from . import studio
         fields["studio_service"] = studio.request(cfg, text, target)
+
+
+def revise(cfg, task, fields, *, local=False, retry=False, automatic=False):
+    """Keep trusted push intent across changes, but never inherit a previous review."""
+    if not standing(cfg) or task["tier"] == "job" or task["source"] == "panzer-repair":
+        return
+    if not retry and not local and not automatic and not {"push_target", "prompt", "criteria", "tier"} & fields.keys():
+        return
+    text = fields.get("prompt", task["prompt"])
+    old = task["push_target"] or task["publish_target"]
+    target = fields.get("push_target")
+    if local or (not automatic and not target and task["push_mode"] == "local"):
+        intake(cfg, text, fields, local=True)
+        return
+    if automatic and task["push_mode"] == "local":
+        fields["push_mode"] = None
+    if old and (not target or target == old) and text != task["prompt"]:
+        if intent.local(text):
+            intake(cfg, text, fields, local=True)
+            return
+        requested, found = intent.resolve(github_app.owner(cfg), text)
+        if requested:
+            name, branch = destination(cfg, old)
+            if not found or found[0].lower() != name.lower() or (found[1] and found[1] != branch):
+                raise PublishError("The new prompt conflicts with the saved destination. Change the push target or select Keep local.")
+    fields["push_target"] = target or old
+    fields.setdefault("tier", task["tier"])
+    intake(cfg, text, fields)
+    if not fields.get("push_target") and retry and "No push authorized" in (task["last_error"] or ""):
+        raise PublishError("This task needs a push target. Enter owner/repo@branch or select Keep local.")
+    if (fields.get("push_target") == old and task["studio_service"] and text == task["prompt"]):
+        fields["studio_service"] = task["studio_service"]
 
 
 def prepare(cfg, work, target, env):
