@@ -861,6 +861,24 @@ class MiscTests(Base):
         self.assertEqual(verify.contract("just a summary"), (None, None))
         self.assertEqual(verify.contract("STATUS: DONE"), ("DONE", None))
 
+    def test_literal_pipeline_must_actually_compare_a_file(self):
+        from pathlib import Path
+        from elves import verify
+        for check in ("echo ok", "printf 'ok | cmp -s - file'", "echo ok # | cmp - file",
+                      "echo ok || cmp - file", "echo ok | cmp - file || true", "printf ok | cat"):
+            self.assertTrue(verify.ineffective(check), check)
+        self.assertFalse(verify.ineffective("echo ok | diff -u - output.txt"))
+        if not os.path.exists(verify.SANDBOX):
+            self.skipTest("needs macOS sandbox-exec")
+        work = Path(self.tmp)
+        target = work / "night-elves-soak" / "soak.txt"
+        target.parent.mkdir()
+        reply = "STATUS: DONE\nCHECK: printf 'Night Elves browser soak 59\\n' | cmp -s - night-elves-soak/soak.txt"
+        for text, expected in (("Night Elves browser soak 59\n", True), ("wrong\n", False)):
+            target.write_text(text)
+            ok, note, _ = self.night(3)._verify("local", work, reply)
+            self.assertEqual(ok, expected, note)
+
     def test_check_sandbox(self):
         from elves import verify
         if not os.path.exists(verify.SANDBOX):

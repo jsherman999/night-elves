@@ -12,6 +12,12 @@ SANDBOX = "/usr/bin/sandbox-exec"
 STATUS_RE = re.compile(r"^[ \t>*_#-]*STATUS[*_]*[ \t]*:[ \t*_]*(DONE|INCOMPLETE)[ \t*_.]*$", re.I | re.M)
 CHECK_RE = re.compile(r"^[ \t>*_#-]*CHECK[*_]*[ \t]*:[*_]*[ \t]*(.*)$", re.I | re.M)
 NOOP = re.compile(r"(?:(?:/usr)?/bin/)?(?:true|:|exit(?:\s+0)?|echo(?:\s+.*)?|printf(?:\s+.*)?)\s*;?\s*", re.I)
+# A literal expected value piped into a comparison checks the file via the
+# pipeline's exit status. Keep comments, quoted pipes and shell fallbacks out.
+FILE_COMPARISON = re.compile(
+    r"""(?:(?:/usr)?/bin/)?(?:echo|printf)(?:\s+(?:'[^']*'|"[^"$\x60\\]*"|[\w%+./-]+))+"""
+    r"\s*\|\s*(?:/usr/bin/)?(?:cmp(?:\s+-s)?|diff(?:\s+-[qu])?)\s+-\s+[\w./][\w./-]*\s*;?")
+
 NO_CHECK = {"", "none", "n/a", "na", "-"}
 DENY_EXEC = ("/usr/bin/sudo", "/usr/bin/su", "/usr/bin/login", "/usr/bin/osascript",
              "/usr/bin/security", "/bin/launchctl", "/usr/bin/ssh", "/usr/bin/scp", "/usr/bin/sftp")
@@ -48,6 +54,11 @@ def json_error(request: str, answer: str) -> str:
             if not all(isinstance(v, str) for v in result):
                 return "Return one flat JSON array of strings, without a nested array."
     return ""
+
+def ineffective(check: str | None) -> bool:
+    if not check or check.startswith("#"):
+        return True
+    return bool(NOOP.fullmatch(check) and not FILE_COMPARISON.fullmatch(check))
 
 def contract(answer: str) -> tuple[str | None, str | None]:
     """(status, check) from the end of an agent's reply. status is DONE, INCOMPLETE or None

@@ -1015,7 +1015,7 @@ class Night:
             return (False, "The agent reported STATUS: INCOMPLETE.",
                     "You reported STATUS: INCOMPLETE. Finish what's left. Your summary then "
                     f"ended:\n{answer.strip()[-1500:]}")
-        if not check or verify.NOOP.fullmatch(check) or check.startswith("#"):
+        if verify.ineffective(check):
             note = "Missing or ineffective CHECK command. Supply one executable test of the result."
             return False, note, note
         limit = self.cfg["limits"]["check_timeout"]
