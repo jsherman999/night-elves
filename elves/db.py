@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS spend (
   secs REAL                                  -- how long the call took
 );
 CREATE INDEX IF NOT EXISTS spend_ts ON spend(backend, ts);
+CREATE INDEX IF NOT EXISTS spend_execute ON spend(backend, task_id) WHERE role='execute';
 """
 TIERS = ("auto", "local", "frontier", "agent")  # 'job' is reserved for internal schedules
 REPAIR = "panzer-repair"
@@ -420,8 +421,11 @@ def usd_since(conn, backend: str, since: str) -> float:
     return conn.execute("SELECT COALESCE(SUM(usd),0) FROM spend WHERE backend=? AND ts>=?",
                         (backend, since)).fetchone()[0]
 
-def trial_available(conn, backend: str, limit: int, task_id: int) -> bool:
-    """One first attempt per task. Use a distinct backend name for each new trial."""
+def trial_available(conn, backend: str, limit: int | None, task_id: int) -> bool:
+    """One first attempt per task, optionally limited to a pilot of N distinct tasks."""
+    if limit is None:
+        return not conn.execute("SELECT 1 FROM spend WHERE task_id=? AND backend=? "
+                                "AND role='execute' LIMIT 1", (task_id, backend)).fetchone()
     used, seen = conn.execute(
         "SELECT count(DISTINCT task_id), count(CASE WHEN task_id=? THEN 1 END) "
         "FROM spend WHERE backend=? AND role='execute'", (task_id, backend)).fetchone()

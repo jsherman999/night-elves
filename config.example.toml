@@ -70,14 +70,13 @@ vision = true
 max_tokens = 16384
 timeout = 600
 
-[backends.qwen4_research]                # separate ledger for a bounded research trial
+[backends.qwen4_research]                # optional research worker with a separate ledger
 enabled = false
 type = "openai_compat"
 base_url = "http://127.0.0.1:18946/v1"
 model = "qwen4-35b-a3b"
 max_tokens = 16384
 timeout = 600
-trial_tasks = 5
 check_with = "nano"                     # the primary local backend also provides search_url
 
 [backends.claude_api]
@@ -141,7 +140,7 @@ argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",  # Anthro
 output = "opencode-json"                  # records its token counts
 session_args = ["--session", "ses_{session_hex}", "--title", "Night Elves #{task_id}"]
 new_session_on = ["compaction"]           # an error with this text: don't continue that session
-max_runs_per_night = 10                   # no window: it runs any time, like the local model
+max_runs_per_night = "unlimited"          # local model, no daily quota
 timeout = 1800                            # hard limit in seconds per local agent turn
 stall_timeout = 720                      # no file changes or new completed commands
 # notes = "List the optional tools actually installed on this worker."
@@ -166,8 +165,7 @@ argv = ["srt", "--settings", "~/.night-elves/srt-settings.json", "--",
 output = "opencode-json"
 session_args = ["--session", "ses_{session_hex}", "--title", "Night Elves #{task_id}"]
 new_session_on = ["compaction"]
-trial_tasks = 5
-max_runs_per_night = 5
+max_runs_per_night = "unlimited"
 timeout = 1800
 stall_timeout = 720
 
@@ -193,8 +191,7 @@ session_args = ["--session", "ses_{session_hex}", "--title", "Night Elves #{task
 new_session_on = ["compaction"]
 service_name = "Inkling"
 service_url = "http://127.0.0.1:8766/v1/models"
-trial_tasks = 5
-max_runs_per_night = 5
+max_runs_per_night = "unlimited"
 timeout = 1800
 stall_timeout = 720
 

@@ -171,7 +171,8 @@ class Setup:
         if c.get("window"):
             bits.append(f"{c['window'][0]:02d}:00-{c['window'][1]:02d}:00")
         if c.get("type") == "command":
-            bits.append(f"{c.get('max_runs_per_night', 5)} runs a night")
+            limit = policy.command_limit(c)
+            bits.append("no daily run limit" if limit is None else f"{limit} runs a night")
         return ", ".join(bits) or "any hour"
 
 def routing(s: Setup) -> Fig:
@@ -676,14 +677,15 @@ def example() -> dict:
         "nano": {"type": "openai_compat", "model": "mistral-5-nano"},
         "qwen4": {"type": "openai_compat", "model": "qwen4-35b-a3b"},
         "inkling_trial": {"type": "command", "argv": ["opencode", "run", "-m",
-                                                       "inkling/inkling-2-mini-metal"]},
+                                                       "inkling/inkling-2-mini-metal"],
+                          "max_runs_per_night": "unlimited"},
         "nano_vision": {"type": "openai_compat", "model": "mistral-5-nano", "vision": True},
         "claude_api": {"type": "anthropic_api", "model": "claude-opus-5-5"},
         "claude_cli": {"type": "command", "argv": ["claude", "-p"], "window": [1, 5]},
         "claude_agent": {"type": "command", "argv": ["claude", "-p"], "window": [1, 7],
                          "max_runs_per_night": 3},
         "nano_agent": {"type": "command", "argv": ["srt", "--", "opencode", "run", "-m",
-                                                    "studio-nano/mistral-5-nano"], "max_runs_per_night": 10},
+                                                    "studio-nano/mistral-5-nano"], "max_runs_per_night": "unlimited"},
         "codex": {"type": "command", "argv": ["srt", "--", "codex", "exec"], "max_runs_per_night": 30},
     }
     cfg["roles"].update(local="nano", classifier="qwen4", local_review="qwen4", local_fallback="qwen4",

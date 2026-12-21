@@ -261,8 +261,9 @@ class Night:
             elif isinstance(e, SpentError):  # failed, but the tokens were used (and billed)
                 spent(e.result)
             elif role == "execute" and (task_id in self.recovering or
-                                        self.cfg["backends"][name].get("trial_tasks")):
-                spent(backends.Result(""))  # failed starts also consume a trial or recovery slot
+                                        policy.is_trial_agent(self.cfg, name) or
+                                        name == self.cfg["roles"].get("local_research_trial")):
+                spent(backends.Result(""))  # failed starts also consume the task's first attempt
             if isinstance(e, LoginRequired):
                 self.down.add(name)
                 self.log(f"  {e} Skipping this backend for the rest of the run.")
@@ -331,7 +332,7 @@ class Night:
             return None
         if role == "local_research_trial" and (task["attempts"] or task["timeouts"]):
             return None
-        limit = self.cfg["backends"][name]["trial_tasks"]
+        limit = self.cfg["backends"][name].get("trial_tasks")
         return name if db.trial_available(self.conn, name, limit, task["id"]) else None
 
     def route(self, task):

@@ -56,8 +56,8 @@ def about(cfg: dict, name: str, roles: list[str]) -> str:
                 "monthly API credit, within a nightly allowance. This is the only backend that "
                 "spends money.")
     elif "opencode" in argv:
-        what = ("opencode driving a local model with tools, inside a sandbox. It costs nothing; a "
-                "run count and a time limit hold it back.")
+        what = ("OpenCode runs a local model with tools in a sandbox. "
+                "Each turn has a time limit.")
     elif "codex" in argv:
         what = ("The Codex CLI on your ChatGPT plan. Nothing is billed per call: the plan's own "
                 "limits apply, and a run count here.")
@@ -333,7 +333,9 @@ def gather(cfg: dict, conn, now: datetime | None = None, ping=True) -> dict:
             if c.get("window"):
                 lim.append(f"{c['window'][0]:02d}:00-{c['window'][1]:02d}:00")
             if c.get("type") == "command":
-                lim.append(f"{db.runs_since(conn, n, today)} of {c.get('max_runs_per_night', 5)} runs today")
+                runs, limit = db.runs_since(conn, n, today), policy.command_limit(c)
+                lim.append(f"{runs} {'run' if runs == 1 else 'runs'} today · no daily limit" if limit is None
+                           else f"{runs} of {limit} runs today")
             if c.get("type") == "anthropic_api":
                 lim.append(f"${state.tonight_left:.2f} left tonight")
             row["limit"] = ", ".join(lim)

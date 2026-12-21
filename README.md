@@ -248,8 +248,9 @@ What "at" means:
 - Under normal hours Claude agent tasks wait for the 01:00–07:00
   window and Claude text tasks for 01:00–05:00. Local models run at any hour.
 - A scheduled task that hits a backend error is retried 30 minutes later.
-- Nightly caps (API allowance, runs per night) count from local midnight, so
-  daytime scheduled runs share the same day's allowance with the night run.
+- Hosted run caps and API allowances count from local midnight. Scheduled
+  daytime calls share the same allowance as the nightly run. The Studio's
+  local models can run any number of jobs per day.
 
 ### Nightly Panzer War bot games
 
@@ -993,7 +994,8 @@ Two common options are
 
 - **The local agent** uses OpenCode inside the sandbox runtime. On the Studio,
   Mistral 5 Nano takes routine coding, precision work and repairs. Inkling 2 Mini
-  tries qualifying small edits with tests. Both can run during the day.
+  tries qualifying small edits with tests. Both can run at any hour without
+  a daily quota. Each task still has its own retry and timeout limits.
 - **Claude Code** (`claude_agent`): takes a task after the local agent has
   failed it or run out of time on it twice (`escalate_after`), and takes priority 1-3 tasks
   (`hard_priority`) from the start. Without a local agent it takes them all.
@@ -1312,6 +1314,19 @@ Editing the task or requeueing it manually discards the saved reply.
 
 #### Local agent time limits and trials
 
+The Studio profile sets `max_runs_per_night = "unlimited"` for `nano_agent`,
+`inkling_trial` and the optional `qwen4_agent`. Direct local text and vision
+calls already run without a quota. The dashboard still counts each run.
+Each task keeps its retry and escalation rules. A hosted reviewer can still
+run out of calls even when the local worker is ready.
+
+To upgrade an existing installation, set that value in the local command
+sections of `~/.night-elves/config.toml`. Remove `trial_tasks` from Inkling
+and any optional Qwen4 trials you want to keep using indefinitely. Leave
+hosted limits unchanged. Restart the dashboard to refresh its settings.
+Omitting `max_runs_per_night` on a command gives it five runs a day.
+The integer `0` blocks runs.
+
 Set `stall_timeout` on the OpenCode command backend to stop an idle turn early.
 For example, 720 seconds allows 12 minutes without file changes or a new completed
 shell command. Repeating the same command and updating session caches do not reset
@@ -1322,7 +1337,8 @@ review can finish afterwards. A timed-out local agent that already printed a
 complete reply can be recovered only after a fresh successful check and manager
 approval. Tasks authorized for a push are excluded from this recovery.
 
-To run a limited trial, define a separate backend for each model and set its
+First-attempt workers can serve unlimited distinct tasks by default. To
+run a limited trial, define a separate backend for each model and set its
 `trial_tasks` to a positive integer. Set `roles.local_agent_trial` to the name of
 a sandboxed command backend and/or `roles.local_research_trial` to the name of
 an OpenAI-compatible backend. The dashboard shows how many distinct tasks have
@@ -1337,7 +1353,7 @@ following order when a task qualifies for local agent work.
 | Audit GitHub Pages, parse a log, repair rejected work or work on regular expressions | Nano via `nano_agent` |
 | Fix a typo in label.py and run pytest | Inkling via `small_agent_trial`, then Nano when unavailable |
 | Implement a Python command line or change an app | Nano via `nano_agent` |
-| Other agent work, exhausted pilots or a failed check | Nano via `nano_agent` |
+| Other agent work, unavailable pilots or a failed check | Nano via `nano_agent` |
 
 The small pilot looks for both a narrow edit and a test command or suite
 in the request or acceptance criteria. It excludes attachments and changes
@@ -1384,7 +1400,7 @@ pins the weights, launchers and server versions.
 | `nano_vision` | 18947 | `mistral-5-nano` | Images, PDFs and exact fields without a web search |
 | `nano_agent` | 18947 | `studio-nano/mistral-5-nano` | Sandboxed coding, audits and repairs |
 | `qwen4` | 18946 | `qwen4-35b-a3b` | Classification, local review, claim checking and fallback for prose or vision |
-| `inkling_trial` | 8766 | `inkling/inkling-2-mini-metal` | Five distinct small edits with tests across restarts |
+| `inkling_trial` | 8766 | `inkling/inkling-2-mini-metal` | Small edits with tests, one first attempt per task |
 
 On upgrade, back up the existing files privately. Copy the new Nano blocks,
 Qwen4 and Inkling settings and matching local role assignments into your

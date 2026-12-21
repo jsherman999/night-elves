@@ -30,7 +30,7 @@ DEFAULTS = {
               "local_fallback": "",  # ordinary prose when the primary local writer fails
               "local_review": "",  # reviews local answers; "" = the local model itself
               "local_agent": "",  # agent tasks try this first, e.g. "local_agent" (opencode)
-              "local_agent_trial": "",  # first attempts only, limited by backend.trial_tasks
+              "local_agent_trial": "",  # first attempts only, optional backend.trial_tasks
               "small_agent_trial": "",  # small coding edits with a named test
               "local_research_trial": "",  # only after the local planner decides to search
               "vision_fallback": "",  # second local vision model for a retry
@@ -90,6 +90,13 @@ def load(path: str | None = None) -> dict:
     if type(cfg["limits"]["local_on_login_failure"]) is not bool:
         raise ValueError("limits.local_on_login_failure must be true or false")
     for name, c in cfg["backends"].items():
+        if c.get("type") == "command" and "max_runs_per_night" in c:
+            limit = c["max_runs_per_night"]
+            if limit != "unlimited" and (type(limit) is not int or limit < 0):
+                raise ValueError(f'{name}: max_runs_per_night must be a nonnegative integer or "unlimited"')
+        count = c.get("trial_tasks")
+        if count is not None and (type(count) is not int or count < 1):
+            raise ValueError(f"{name}: trial_tasks must be a positive integer when set")
         if "use_setup_token" in c and (type(c["use_setup_token"]) is not bool or
                 c.get("type") != "command" or not c.get("argv") or
                 os.path.basename(c["argv"][0]) != "claude"):
@@ -106,9 +113,8 @@ def load(path: str | None = None) -> dict:
         name = cfg["roles"].get(role)
         if name:
             c = cfg["backends"].get(name, {})
-            count = c.get("trial_tasks", 0)
-            if c.get("type") != expected or type(count) is not int or count < 1:
-                raise ValueError(f"{role} requires a {expected} backend with positive trial_tasks")
+            if c.get("type") != expected:
+                raise ValueError(f"{role} requires a {expected} backend")
     agents = [cfg["roles"][r] for r in ("local_agent", "local_agent_trial", "small_agent_trial")
               if cfg["roles"][r]]
     if len(agents) != len(set(agents)):

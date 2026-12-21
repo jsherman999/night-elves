@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from elves import backends, config, db, dispatcher, workflow
+from elves import backends, config, dash, db, dispatcher, policy, workflow
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("studio", ROOT / "scripts/studio.py")
@@ -88,6 +88,73 @@ class StudioTest(unittest.TestCase):
         n.down.add("nano_vision")
         self.assertEqual(n.route(task).executor, "qwen4")
         self.assertIn("Default · mistral-5-nano", workflow.render(cfg))
+
+    def test_local_workers_have_no_daily_or_lifetime_quota(self):
+        cfg = self.cfg
+        conn = db.connect(cfg["paths"]["db"])
+        self.addCleanup(conn.close)
+        for name in ("qwen4_agent", "qwen4_research"):
+            self.assertFalse(cfg["backends"][name]["enabled"])
+            cfg["backends"][name]["enabled"] = True
+        cfg["roles"].update(local_agent_trial="qwen4_agent", local_research_trial="qwen4_research")
+        night = dispatcher.Night(cfg, conn, backends.build(cfg))
+        local = ("nano_agent", "inkling_trial", "qwen4_agent", "qwen4_research",
+                 "nano", "nano_vision", "qwen4")
+        for i in range(12):
+            tid = db.add_task(conn, f"Prior task {i}")
+            for name in local:
+                db.record_spend(conn, name, tid, "execute")
+        self.assertIsNone(night._trial(db.get(conn, tid), "small_agent_trial"))
+        for prompt, name in (("Audit GitHub Pages with Python", "nano_agent"),
+                             ("Fix a typo in label.py and run pytest", "inkling_trial"),
+                             ("Implement a Python CLI", "qwen4_agent")):
+            t = db.get(conn, db.add_task(conn, prompt, tier="agent"))
+            self.assertEqual(night.route(t).executor, name)
+            self.assertIn("no daily run limit", workflow.Setup(cfg).hours(name))
+        self.assertEqual(night._trial(t, "local_research_trial"), "qwen4_research")
+        with patch.object(db, "runs_since", side_effect=AssertionError("quota lookup")):
+            for name in local:
+                self.assertTrue(night.ok(name))
+        rows = {b["name"]: b for b in dash.gather(cfg, conn, ping=False)["backends"]}
+        for name in local:
+            self.assertEqual(rows[name]["state"], "ready")
+            self.assertNotIn("trial tasks", rows[name]["limit"])
+            if cfg["backends"][name]["type"] == "command":
+                self.assertIn("12 runs today · no daily limit", rows[name]["limit"])
+        cfg["backends"]["nano_agent"]["window"] = [1, 7]
+        afternoon = night.now().replace(hour=14)
+        self.assertFalse(policy.available("nano_agent", cfg, conn, None, night.period_start, afternoon))
+        self.assertTrue(policy.available("nano_agent", cfg, conn, None, night.period_start, afternoon,
+                                         override_hours=True))
+        del cfg["backends"]["nano_agent"]["window"]
+        night.down.add("nano_agent")
+        self.assertFalse(night.ok("nano_agent"))
+        cfg["backends"]["nano_agent"]["enabled"] = False
+        self.assertFalse(policy.available("nano_agent", cfg, conn, None, night.period_start, night.now()))
+
+    def test_hosted_defaults_and_zero_quota_still_apply(self):
+        cfg = self.cfg
+        conn = db.connect(cfg["paths"]["db"])
+        self.addCleanup(conn.close)
+        cfg["backends"]["hosted"] = {"type": "command", "argv": ["example"]}
+        night = dispatcher.Night(cfg, conn, backends.build(cfg))
+        for _ in range(5):
+            self.assertTrue(night.ok("hosted"))
+            db.record_spend(conn, "hosted", None, "review")
+        self.assertFalse(night.ok("hosted"))
+        cfg["backends"]["hosted"]["max_runs_per_night"] = 0
+        self.assertEqual(policy.command_limit(cfg["backends"]["hosted"]), 0)
+        self.assertFalse(policy.available("hosted", cfg, conn, None, "9999", night.now(),
+                                          override_hours=True))
+
+    def test_invalid_run_limits_are_rejected(self):
+        p = self.home / "limits.toml"
+        for setting in ('max_runs_per_night="none"', 'max_runs_per_night=false',
+                        'max_runs_per_night=-1', 'trial_tasks=0', 'trial_tasks=true'):
+            with self.subTest(setting=setting):
+                p.write_text(f'[backends.worker]\ntype="command"\n{setting}\n')
+                with self.assertRaisesRegex(ValueError, setting.split("=")[0]):
+                    config.load(str(p))
 
     def test_model_identity_checks(self):
         import io

@@ -75,6 +75,11 @@ def names(cfg: dict, role: str) -> list[str]:
     v = cfg["roles"].get(role) or []
     return [v] if isinstance(v, str) else [n for n in v if n]
 
+def command_limit(c: dict) -> int | None:
+    """Daily run quota. Keep the default for commands without an explicit setting."""
+    limit = c.get("max_runs_per_night", 5)
+    return None if limit == "unlimited" else limit
+
 def available(name, cfg, conn, state: State | None, run_start: str, now: datetime, down=(),
               *, override_hours=False) -> bool:
     c = cfg["backends"].get(name)
@@ -83,8 +88,9 @@ def available(name, cfg, conn, state: State | None, run_start: str, now: datetim
     if c["type"] == "anthropic_api":
         return state is not None and state.tonight_left > MIN_USD
     if c["type"] == "command":
+        limit = command_limit(c)
         return ((override_hours or in_window(c.get("window"), now.hour))
-                and db.runs_since(conn, name, run_start) < c.get("max_runs_per_night", 5))
+                and (limit is None or db.runs_since(conn, name, run_start) < limit))
     return True
 
 def local_search(cfg: dict, name: str | None) -> bool:

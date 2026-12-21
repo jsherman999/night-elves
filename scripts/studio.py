@@ -11,7 +11,7 @@ import tempfile
 import tomllib
 from urllib.request import urlopen
 
-from elves import agentweb, backends, config, db, dispatcher
+from elves import agentweb, backends, config, db, dispatcher, policy
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
@@ -55,6 +55,9 @@ def check(cfg):
         base = f"http://127.0.0.1:{port}/v1"
         provider, mid = model.split("/", 1)
         if name != "qwen4":
+            if policy.command_limit(backend) is not None or "trial_tasks" in backend:
+                print(f"Keeping configured quota for {name}. For unlimited local use, set "
+                      'max_runs_per_night = "unlimited" and remove trial_tasks in that section.')
             argv = backend["argv"]
             oc = json.loads(Path(backend["env"]["OPENCODE_CONFIG"]).expanduser().read_text())
             p = oc["providers"][provider]
