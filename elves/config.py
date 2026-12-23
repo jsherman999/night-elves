@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 DEFAULTS = {
     "jobs": {"panzer_war": False, "panzer_repair": False, "panzer_publish": False,
-             "night_elves_soak": ""},
+             "night_elves_soak": "", "night_elves_explore": False, "night_elves_repair": False},
     "paths": {"db": "~/.night-elves/queue.db", "results": "~/.night-elves/results",
               "work": "~/.night-elves/work",   # agent-tier tasks each get work/<id>/
               "attachments": "~/.night-elves/attachments"},  # a task's files: attachments/<id>/
@@ -84,7 +84,7 @@ def load(path: str | None = None) -> dict:
         raise ValueError("agent_web.enabled must be true or false")
     if cfg["agent_web"]["enabled"]:
         local_search(cfg["agent_web"]["search_url"])
-    for key in ("panzer_war", "panzer_repair", "panzer_publish"):
+    for key in ("panzer_war", "panzer_repair", "panzer_publish", "night_elves_explore", "night_elves_repair"):
         if type(cfg["jobs"][key]) is not bool:
             raise ValueError(f"jobs.{key} must be true or false")
     if type(cfg["limits"]["local_on_login_failure"]) is not bool:
@@ -142,6 +142,9 @@ def load(path: str | None = None) -> dict:
         raise ValueError("LAN prompt publishing requires push.prompt_targets")
     if cfg["push"]["prompt_targets"] and not cfg["push"]["github_app"]:
         raise ValueError("Prompt publishing requires the GitHub App")
+    if cfg["jobs"]["night_elves_repair"] and not (cfg["jobs"]["night_elves_explore"]
+            and cfg["jobs"]["night_elves_soak"] and owner.lower() == "jsherman999"):
+        raise ValueError("Night Elves automatic repair requires the Studio's browser soak and exploration.")
     if cfg["jobs"]["night_elves_soak"]:
         from . import site_soak
         site_soak.validate(cfg)

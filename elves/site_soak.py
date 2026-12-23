@@ -1,7 +1,10 @@
 """An independent Studio controller for the nightly Night Elves browser test."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import re
 import subprocess
 import time
 from contextlib import closing
@@ -56,21 +59,56 @@ def browser(cfg, cookie, operation, **args):
     return json.loads(result.stdout)
 
 
-def completed(conn, child, deadline):
+def ticket(session, tid, text, tier):
+    msg = json.dumps([tid, text, tier]).encode()
+    return f"{tid}." + hmac.new(session.encode(), msg, hashlib.sha256).hexdigest()
+
+
+def authenticate(conn, session, value, text, tier):
+    tid = int(value.split(".", 1)[0])
+    task = db.get(conn, tid)
+    if not (task and task["source"] == db.UI_SOAK and task["status"] == "running"
+            and hmac.compare_digest(value, ticket(session, tid, text, tier))):
+        raise ValueError("Invalid or expired browser test.")
+    return tid
+
+
+def child_worker(cfg, conn, deadline):
+    # One dispatcher scoped to this controller. No global queue drain, stale
+    # recovery, launchd lock, or quota reset. The normal policy and ledger apply.
+    from . import backends, dispatcher
+    worker = dispatcher.Night(cfg, conn, backends.build(cfg))
+    worker.deadline = deadline
+    return worker.process
+
+
+def completed(conn, child, deadline, run):
     while time.monotonic() < deadline:
         t = db.get(conn, child)
         if t["status"] == "done":
             return t
         if t["status"] in ("cancelled", "failed"):
             raise RuntimeError(f"Child #{child} {t['status']}. {t['last_error'] or ''}")
+        if t["status"] == "queued" and t["run_after"] and t["run_after"] <= db.iso():
+            if run(t) != "skipped":
+                continue
+            raise RuntimeError(f"No eligible worker for child #{child}. Check model availability and budget.")
         time.sleep(5)
     raise TimeoutError(f"Timed out watching #{child}. Check the queue, model availability and worker log.")
 
 
+def check_answer(task):
+    text = Path(task["result_path"]).read_text()
+    body = re.search(r"(?m)^## Result \([^\n]*\)\n([\s\S]*?)(?=^## |\Z)", text)
+    if not body or body[1].strip() != "42":
+        raise ValueError(f"Auto #{task['id']} must return only 42.")
+
+
 def exercise(cfg, conn, tid, cookie, step):
-    """Never acquire the dispatcher lock. Only the worker may execute or publish child tasks."""
+    """Use the dispatcher for the two bound children without holding the normal queue lock."""
     validate(cfg)
     deadline = time.monotonic() + TIMEOUT
+    run = child_worker(cfg, conn, deadline)
     target = cfg["jobs"]["night_elves_soak"]
     repo = target.split("@")[0]
     step("Checking the App installation and dedicated repository")
@@ -88,23 +126,25 @@ def exercise(cfg, conn, tid, cookie, step):
     for tier, prompt in prompts:
         step(f"Submitting {tier.title()} with Run now")
         child = browser(cfg, cookie, "submit", tier=tier, prompt=prompt,
+                        parent=ticket(cookie[1], tid, prompt, tier),
                         target=target if tier == "agent" else None)["id"]
         task = db.get(conn, child)
         if (not task or task["source"] != "web" or task["prompt"] != prompt
-                or task["parent_id"] is not None or not task["run_after"]):
+                or task["parent_id"] != tid or not task["run_after"]
+                or task["push_target"] != (target if tier == "agent" else None)):
             raise ValueError("Browser submission did not match the immediate task.")
-        db.update(conn, child, parent_id=tid)
         step(f"Monitoring {tier.title()} child #{child}")
-        task = completed(conn, child, deadline)
+        task = completed(conn, child, deadline, run)
         browser(cfg, cookie, "result", child=child)
         if tier == "auto":
+            check_answer(task)
             step(f"Checking Run again on #{child}")
             def executions():
                 return conn.execute("SELECT count(*) FROM spend WHERE task_id=? AND role='execute'",
                                     (child,)).fetchone()[0]
             before = executions()
             browser(cfg, cookie, "retry", child=child)
-            completed(conn, child, deadline)
+            check_answer(completed(conn, child, deadline, run))
             if executions() <= before:
                 raise ValueError(f"No fresh execution for #{child} after Run again.")
             step(f"Verified a second completed run of #{child}")
@@ -117,6 +157,14 @@ def exercise(cfg, conn, tid, cookie, step):
             if not studio._responds(url, marker):
                 raise ValueError(f"{name} failed its Studio health check at {url}")
         step(f"Verified the configured Studio endpoints for {name}")
+
+
+def stop_children(conn, tid):
+    conn.execute("UPDATE tasks SET status='failed', stage=NULL, updated_at=?, "
+                 "last_error='Browser test stopped. Inspect work before retrying.', "
+                 "publish_state=CASE WHEN publish_state='sending' THEN 'failed' ELSE publish_state END "
+                 "WHERE parent_id=? AND source='web' AND status IN ('queued','running','planning','review')",
+                 (db.iso(), tid))
 
 
 def tick(cfg, conn, cookie, now):
@@ -135,9 +183,14 @@ def tick(cfg, conn, cookie, now):
     try:
         if (now - datetime.fromisoformat(task["run_after"])).total_seconds() > TIMEOUT:
             raise ValueError("Missed this night's browser test window.")
+        if cfg["jobs"]["night_elves_explore"]:
+            from . import site_checks
+            site_checks.exercise(cfg, conn, tid, step)
         exercise(cfg, conn, tid, cookie, step)
     except Exception as exc:
         error = live.redact(str(exc))[:650] or type(exc).__name__
+        with conn:
+            stop_children(conn, tid)
     outcome = "failed" if error else "done"
     file = Path(cfg["paths"]["results"]) / f"{tid}.md"
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -153,6 +206,9 @@ def monitor(cfg, name, session):
         try:
             with closing(db.connect(cfg["paths"]["db"])) as conn:
                 with conn:
+                    for row in conn.execute("SELECT id FROM tasks WHERE source=? AND status='running'",
+                                            (db.UI_SOAK,)).fetchall():
+                        stop_children(conn, row["id"])
                     conn.execute("UPDATE tasks SET status='failed', stage=NULL, updated_at=?, last_error=? "
                                  "WHERE source=? AND status='running'",
                                  (db.iso(), "Browser soak interrupted. Check its children before retrying.", db.UI_SOAK))

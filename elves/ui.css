@@ -213,6 +213,9 @@ max-width:18em;overflow-wrap:break-word}
   .nav { display:grid; grid-template-columns:1fr auto; gap:8px; padding-top:12px }
   .links { grid-row:2; grid-column:1/-1; min-height:42px; gap:23px }
   .create { grid-column:2; grid-row:1; padding:7px 12px }
+  .create,button.mini,details>summary { min-height:44px }
+  button.mini { min-width:44px }
+  .hint { font-size:14px; line-height:1.45 }
   .brand img { width:30px; height:30px }
   main { padding:20px 0 44px }
   h1 { font-size:24px }

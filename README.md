@@ -1203,27 +1203,61 @@ each repository and branch separately.
 
 #### Night Elves browser soak
 
-On the Studio, install Chrome and Node, then run
+On the Studio, install Chrome and Node and run
 `npm ci --prefix e2e --ignore-scripts` in the editable source checkout.
-Enable App prompt targets and set the following option under `[jobs]`.
+Enable App prompt targets. The Studio uses the following options in `[jobs]`.
 
 ```toml
 night_elves_soak = "jsherman999/night-elves-soak@main"
+night_elves_explore = true
+night_elves_repair = true
 ```
 
-Use your configured GitHub owner. The repository name and branch are fixed.
-Restart the loopback web service. Its controller schedules a job at 1 AM
-Studio time and leaves the worker free to execute the test tasks. Cancel
-a queued occurrence to skip one night or clear the option and restart to
-disable it. A service interruption marks an active test failed to avoid
-repeating a push.
+Restart the loopback web service after changing the settings. Its controller
+reserves one job per local date at 1 AM. Skip a queued date to cancel just
+that occurrence. Clear the destination and disable both options to turn it
+off completely. Panzer War has its own independent schedule.
 
-The controller checks the queue, dashboard, workflow and logs in a phone-sized
-browser. It submits and reruns an Auto task, then requests a reviewed Agent
-commit updating only `soak.txt` in the dedicated repository. It checks the
-verified commit record and tests the configured Studio service endpoints.
-The task result records the steps, child IDs and first failure. Normal worker
-budgets and review rules apply. The test does not redeploy your services.
+The browser submits two tasks through the real queue. A signed submission
+binds each to the active soak at insertion. A dedicated dispatcher runs
+only these tasks while normal work continues. Both use the existing routing,
+budget ledger and review policy. The worker skips active browser children
+during pickup and crash recovery. A web restart marks interrupted checks
+failed, preserving evidence and preventing duplicate publication.
+
+The Auto check requires the exact numerical answer on both the first run
+and the retry. The Agent checks a one-line marker and requests a reviewed
+push to the dedicated test repository. The controller verifies the published
+commit receipt, session logs and configured Studio services.
+
+With exploration enabled, each night's task number seeds a reproducible
+walk through an isolated queue. Playwright exercises phone and desktop
+layouts, changes scheduling and priority, preserves files across validation
+errors, edits and retries GitHub targets, opts out of publication, searches,
+archives and restores. The live workflow test and Python suite run as well.
+A local model reviews a synthetic screenshot and interaction details for
+usability issues. Its suggestions are advisory.
+
+The Studio checks LAN controls and the Tailscale HTTPS endpoint without
+sending credentials. When the trusted iPhone opens the queue over Tailscale,
+the page can also check mobile width, dashboard and workflow access once
+per 30 minutes. Only the latest timestamp and outcome are retained. The task
+page shows the last observation separately. No phone visit means no fresh
+device result.
+
+**Automatic Night Elves repair** is opt-in on the Studio. A repeatable
+failure in the isolated checks creates one repair per revision and symptom.
+A network interruption, a failed live service or a visual suggestion alone
+does not authorize changes. The repair runs as a normal agent task against
+`jsherman999/night-elves@main`. The host requires an independent PASS, a
+single commit based on the recorded revision, application changes and a
+new regression test. It rejects changes to existing tests or the repair and
+publication harness. It runs the regression on both revisions, replays the
+same browser seed and checks the full suite before publishing the exact
+reviewed commit. It then fast-forwards the clean Studio checkout, restarts
+the web service and verifies the live site. If installation fails, use
+**Retry Studio service** to retry that revision without another coding turn.
+The original failed job and the linked repair retain separate reports.
 
 ### Tools and network
 

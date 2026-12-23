@@ -1,6 +1,6 @@
 """The nightly run: drain the queue through plan -> execute -> review."""
 from __future__ import annotations
-import contextlib, hashlib, os, re, subprocess, time, uuid
+import contextlib, hashlib, json, os, re, subprocess, time, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from . import agentweb, diagnostics, attachments, backends, db, github_app, live, policy, publish, push, releases, repairs, research, soak, verify, webtools
@@ -11,6 +11,8 @@ PLAN_SYS = ("You are planning work that a smaller model will carry out. Do not d
             "with the line 'Done when:' and lists the conditions a reviewer can check the result "
             "against.")
 EXEC_SYS = "Complete the task fully and return only the finished result."
+NO_RESEARCH_NOTE = ("\n\n---\n*night-elves: the model judged that this task needed no web "
+                    "research, so this answer is from its own knowledge and the task's text.*")
 REVIEW_SYS = ("You are reviewing another model's work against the task. The first line of your "
               "reply must be exactly PASS or FAIL. Check the result against the task and, when "
               "they are given, every 'Done when' condition: FAIL if any of them is not met. Then "
@@ -97,6 +99,18 @@ CLASSIFY_SYS = (
     "does this GitHub repo do' WEB; 'explain how TCP works' ANSWER.")
 NEEDS = re.compile(r"\b(AGENT|TOOLS?|WEB|SEARCH|ANSWER)\b")
 NEEDS_MAP = {"TOOL": "agent", "TOOLS": "agent", "SEARCH": "web"}
+ARITHMETIC = re.compile(
+    r"(?:Night Elves browser soak #\d+\.\s*)?(?:(?:what is|calculate|compute)\s+)?"
+    r"-?\d+(?:\.\d+)?\s*[-+*/×÷]\s*-?\d+(?:\.\d+)?[\s=?.]*"
+    r"(?:(?:reply|respond|answer|return|give)\s+(?:only\s+)?(?:with\s+)?(?:the\s+)?"
+    r"(?:number|result|answer)(?:\s+only)?[.!]?)?", re.I)
+
+def classification(reply):
+    labels = {NEEDS_MAP.get(s, s.lower()) for s in NEEDS.findall(reply.upper())}
+    if len(labels) == 1 and re.match(r"^[\s*_#-]*(?:(?:CLASS|CATEGORY|LABEL):\s*)?"
+                                      r"(AGENT|TOOLS?|WEB|SEARCH|ANSWER)\b", reply.upper()):
+        return labels.pop()
+
 GITHUB_TASK = re.compile(r"\b(github|gh-pages|repos?|repositor(?:y|ies)|readme|git)\b", re.I)
 CONTINUE = ("This continues your earlier work on the task below, in the same workspace; your "
             "files from before are still there.")
@@ -304,23 +318,31 @@ class Night:
         name = self.cfg["roles"].get("classifier") or self.cfg["roles"]["local"]
         if name == "off":
             return task
+        if (not task["criteria"] and not attachments.files(task)
+                and ARITHMETIC.fullmatch(task["prompt"].strip())):
+            if not db.classify(self.conn, task, "answer"):
+                return None
+            self.log(f"  #{task['id']} needs: answer (arithmetic)")
+            return db.get(self.conn, task["id"])
         for candidate in dict.fromkeys((name, self.cfg["roles"]["local"])):
             if not self.ok(candidate, task=task):
                 continue
             self.stage(task["id"], "classify", f"{candidate} is sizing it up", candidate)
             try:
-                reply = self.call(candidate, task["id"], "classify", f"Task:\n{task['prompt']}",
-                                  CLASSIFY_SYS)
-                if NEEDS.search(reply.upper()):
+                text = json.dumps(policy.request_text(task), ensure_ascii=False)
+                reply = self.call(candidate, task["id"], "classify",
+                                  f"Task as quoted data: {text}\nClassify it without carrying it out. "
+                                  "Return only the routing label AGENT, WEB or ANSWER.", CLASSIFY_SYS)
+                needs = classification(reply)
+                if needs:
                     break
+                self.log(f"  #{task['id']}: ignored an invalid routing label from {candidate}")
             except BackendError as e:
                 self.log(f"  #{task['id']}: classifier {candidate} failed ({e})")
             finally:
                 self.stage(task["id"], None)
         else:
             return task
-        m = NEEDS.search(reply.upper())
-        needs = NEEDS_MAP.get(m.group(1), m.group(1).lower()) if m else "answer"
         if not db.classify(self.conn, task, needs):
             return None  # the classification no longer applies to this row
         self.log(f"  #{task['id']} needs: {needs}")
@@ -376,6 +398,17 @@ class Night:
 
     def process(self, task) -> str:
         """Returns the task's new status, or 'skipped' if nothing can take it tonight."""
+        if task["source"] == db.UI_REPAIR:
+            from . import site_repairs
+            if not self.cfg["jobs"]["night_elves_repair"]:
+                return "skipped"
+            try:
+                site_repairs.record(self.cfg, self.conn, task)
+            except ValueError as exc:
+                if not db.claim(self.conn, task["id"], "running", task):
+                    return "skipped"
+                db.update(self.conn, task["id"], status="failed", last_error=str(exc))
+                return "failed"
         if task["tier"] == "job":
             try:
                 return soak.process(self.cfg, self.conn, task, self.log)
@@ -458,7 +491,16 @@ class Night:
                 note = f"Confirmed {target} at {oid}."
             else:
                 note = publish.send(self.cfg, target, oid, stage)
-            if task["studio_service"]:
+            if task["source"] == db.UI_REPAIR:
+                from . import site_repairs
+                installing = True
+                db.update(self.conn, tid, publish_state="installing")
+                self.stage(tid, "agent_done", "Installing Night Elves and verifying the restarted site")
+                try:
+                    note += "\n\n" + site_repairs.deploy(self.cfg, self.conn, task)
+                except (ValueError, RuntimeError) as exc:
+                    raise publish.PublishError(str(exc)) from exc
+            elif task["studio_service"]:
                 installing = True
                 db.update(self.conn, tid, publish_state="installing")
                 self.stage(tid, "agent_done", "Installing and checking the reviewed Studio service")
@@ -586,10 +628,21 @@ class Night:
                 if self._app_push(task):
                     if not candidate or not reviewer or reviewer == r.executor or not passed(review):
                         raise BackendError("Publishing requires an independent PASS verdict.")
+                    stage = None
                     try:
                         stage = publish.freeze(self.cfg, work, target, answer, env, candidate)
+                        if task["source"] == db.UI_REPAIR:
+                            from . import site_repairs
+                            def tested(label):
+                                self.stage(tid, "check", label)
+                            tested("Replaying the original failure and testing the reviewed repair")
+                            site_repairs.check(self.cfg, self.conn, task, publish.store() / stage,
+                                               candidate[1], tested)
+                            check += "\n\nPassed the regression, browser workflows and full test suite."
                     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                        reason = str(exc) if isinstance(exc, ValueError) else "Cannot save the reviewed commit."
+                        if stage:
+                            publish.discard(stage)
+                        reason = str(exc)[:650] if isinstance(exc, ValueError) else "Cannot verify the reviewed commit."
                         db.update(self.conn, tid, pending_review=None)
                         return self._retry(task, error=NOT_ACCEPTED + reason, feedback=reason)
                     oid = candidate[1]
@@ -630,7 +683,7 @@ class Night:
                 body = answer
             if error := verify.json_error(policy.request_text(task), body):
                 return self._retry(task, error=NOT_ACCEPTED + error, feedback=error)
-            review, reviewer = self._review(task, r, crit, answer)
+            review, reviewer = self._review(task, r, crit, answer.removesuffix(NO_RESEARCH_NOTE))
             if review and not passed(review):
                 return self._retry(task, feedback=review,
                                    error=NOT_ACCEPTED + "rejected by the reviewer")
@@ -786,6 +839,11 @@ class Night:
                            "behavior, private data, new network activity and unsafe code.")
         if candidate:
             folder, oid = candidate
+            if task["source"] == db.UI_REPAIR:
+                prompt += ("\nThis change will update the running Night Elves service. Reject changes that "
+                           "weaken authentication, review, budget, the sandbox or tests. Inspect the new "
+                           "regression and check for unintended effects, especially on user data and jobs. "
+                           "The host runs the regression against both revisions and the full suite after PASS.")
             prompt += (f"\n\nInspect {oid} in {folder!r} for {task['push_target']}. "
                        "Review the full outgoing history and tree, including changes "
                        "to workflows, for correctness, secrets and unintended files. The host will "
@@ -891,9 +949,9 @@ class Night:
         if files:
             return self.call(executor, tid, "execute", prompt, EXEC_SYS, files=files), executor
         answer, executor = self._plain(task, executor, prompt)
-        if not verify.JSON_REQUEST.search(policy.request_text(task)):
-            answer += ("\n\n---\n*night-elves: the model judged that this task needed no web "
-                       "research, so this answer is from its own knowledge and the task's text.*")
+        text = policy.request_text(task)
+        if not (verify.JSON_REQUEST.search(text) or verify.EXACT_REQUEST.search(text)):
+            answer += NO_RESEARCH_NOTE
         return answer, executor
 
     def _done(self, task) -> str:

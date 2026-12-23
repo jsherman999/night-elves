@@ -91,6 +91,15 @@ class TrustedServe(Base):
             finally:
                 c.close()
         self.assertIn("Trusted Tailscale device",request("/")[1])
+        self.cfg["jobs"]["night_elves_explore"] = True
+        phone = {**HEADERS, "User-Agent": "Mobile iPhone"}
+        self.assertIn("id=phone-check",request("/",headers=phone)[1])
+        self.assertEqual(request("/soak/phone", {"outcome":"ok"}, SITE)[0],403)
+        self.assertEqual(request("/soak/phone", {"outcome":"ok"}, None, phone)[0],403)
+        self.assertEqual(request("/soak/phone", {"outcome":"bad"}, SITE, phone)[0],400)
+        self.assertEqual(request("/soak/phone", {"outcome":"ok"}, SITE, phone)[0],200)
+        with db.connect(self.cfg["paths"]["db"]) as conn:
+            self.assertEqual(conn.execute("SELECT outcome FROM phone_check").fetchone()[0], "ok")
         self.assertIn("id=token",request("/",headers={})[1])
         self.assertIn("id=token",request("/github",headers={**HEADERS,"X-Forwarded-For":"100.78.1.8"})[1])
         with patch.object(github_app,"path",return_value=Path(self.tmp)/"fake"), \

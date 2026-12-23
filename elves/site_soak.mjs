@@ -15,7 +15,10 @@ async function visit(page) {
     }
   }
   const button = name => page.getByRole('button', {name, exact:true});
-  if (operation === 'inspect') {
+  if (operation === 'explore') {
+    const {explore} = await import('../e2e/explore.mjs');
+    return explore(page, base, args.plan);
+  } else if (operation === 'inspect') {
     await open('/');
     await page.getByRole('heading', {name:'Queue',exact:true}).waitFor();
     await open('/dashboard');
@@ -65,8 +68,14 @@ try {
   const context = await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,
                                              serviceWorkers:'block'});
   await context.addCookies([{name:cookie[0],value:cookie[1],url:base,httpOnly:true,sameSite:'Strict'}]);
-  await context.route('**/*', route => new URL(route.request().url()).origin === base ?
-    route.continue() : route.abort());
+  await context.route('**/*', route => {
+    const r = route.request();
+    if (new URL(r.url()).origin !== base) return route.abort();
+    if (args.parent && r.method() === 'POST' && r.url() === base + '/tasks') {
+      return route.continue({headers:{...r.headers(), 'X-Elves-Soak':args.parent}});
+    }
+    return route.continue();
+  });
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   const errors = [];

@@ -27,6 +27,9 @@ HOME_SECRETS = (".ssh", ".gnupg", ".aws", ".config", ".night-elves/env", "Librar
 TAIL = 3000  # characters of the check's output kept for the result and the feedback
 
 # Match explicit output instructions. An input named data.json is not an instruction.
+EXACT_REQUEST = re.compile(
+    r"\b(?:only|exactly|nothing else|no (?:explanation|commentary|extra text|markdown)|"
+    r"(?:single|one) (?:word|number|line|integer|character)|just (?:the|a) (?:number|answer|result))\b", re.I)
 JSON_REQUEST = re.compile(
     r"(?<!not )(?<!don't )\b(?:return|output|respond with|reply with|give me|provide)\s+"
     r"(?:only\s+)?(?:a\s+)?(?:(?:strict|valid|raw)\s+)?json\b"

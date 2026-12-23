@@ -178,7 +178,13 @@ def task_detail(cfg: dict, conn, task) -> dict:
         text = ""
     notice = agent_window_notice(cfg, task, datetime.now().astimezone())
     release = releases.get(conn, tid) if task["source"] == db.REPAIR else None
-    return {"calls": dash.task_calls(conn, tid), "log": dash.task_log(cfg, tid), "plan": text,
+    extra = {}
+    if task["source"] == db.UI_SOAK:
+        from . import site_checks
+        extra["phone"] = site_checks.phone_status(conn) if cfg["jobs"]["night_elves_explore"] else ""
+        extra["children"] = [(r["id"], "Repair" if r["source"] == db.UI_REPAIR else r["tier"].title(), r["status"])
+                             for r in conn.execute("SELECT * FROM tasks WHERE parent_id=? ORDER BY id", (tid,))]
+    return {**extra, "calls": dash.task_calls(conn, tid), "log": dash.task_log(cfg, tid), "plan": text,
             "window_notice": notice if not release else None, "release": release,
             "auto_publish": cfg["jobs"]["panzer_publish"],
             "live": workflow.live_figure(cfg, task, live.stage(task, release))}
@@ -220,7 +226,7 @@ def act(cfg: dict, conn, tid: int, d: dict, *, trusted=True) -> str:
             raise LookupError(f"no task #{tid}")
         if t["tier"] == "job":
             raise ValueError("Scheduled jobs can only be cancelled or archived.")
-        if t["source"] == db.REPAIR:
+        if t["source"] in (db.REPAIR, db.UI_REPAIR):
             raise ValueError("Soak repairs have fixed instructions and a host-controlled publication policy.")
         if action == "guide":
             return guide.start(cfg, conn, t, result_text(cfg, t))
@@ -651,6 +657,7 @@ def make_handler(cfg: dict, token: str | None):
                     automatic = publishing["app"] and cfg["push"].get("prompt_targets") and (
                         cfg["push"].get("lan_prompt_targets") if lan else bool(token))
                     return self._send(200, pages.home(rows, msg, use, q, found, old, lan=lan,
+                                                       phone_check=cfg["jobs"]["night_elves_explore"],
                                                        automatic=automatic, trusted=trusted, **publishing), HTML)
                 finally:
                     conn.close()
@@ -727,6 +734,14 @@ def make_handler(cfg: dict, token: str | None):
                 if staged is not None and not self._wants_json():
                     return self._redirect("/?m=" + quote(f"Not queued: {e}"))
                 return self._send(400, {"error": str(e), "message": f"Not queued: {e}"})
+            if u.path == "/soak/phone":
+                if (lan or not self._trusted_post() or not cfg["jobs"]["night_elves_explore"]
+                        or "iPhone" not in self.headers.get("User-Agent", "")):
+                    return self._send(403, BAD_TOKEN)
+                from . import site_checks
+                if not site_checks.phone_report(cfg, d.get("outcome")):
+                    return self._send(400, {"error": "Unknown check"})
+                return self._send(200, {"ok": True})
             if u.path == "/login":
                 github = d.get("next") == "/github"
                 if self._trusted_post():
@@ -766,6 +781,11 @@ def make_handler(cfg: dict, token: str | None):
                         kw = dict(source="web", tier=tier, run_after=after, override_hours=override,
                                   priority=int(d.get("priority") or priority),
                                   criteria=str(d.get("criteria") or ""), push_target=d.get("push_target"))
+                        if parent := self.headers.get("X-Elves-Soak"):
+                            from . import site_soak
+                            if lan or self.client_address[0] != "127.0.0.1" or not self._cookie_ok():
+                                return self._send(403, BAD_TOKEN)
+                            kw["parent_id"] = site_soak.authenticate(conn, session, parent, text, tier)
                         if token or lan:
                             publish.intake(cfg, text, kw, lan=lan, local=d.get("keep_local") in ("1", True))
                         tid, nfiles = queue(cfg, conn, text, staged, refs, **kw)

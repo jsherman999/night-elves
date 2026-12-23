@@ -62,6 +62,18 @@ CREATE TABLE IF NOT EXISTS panzer_releases (
   attempts INTEGER NOT NULL DEFAULT 0,
   note TEXT
 );
+CREATE TABLE IF NOT EXISTS site_repairs (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  revision TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  seed INTEGER NOT NULL,
+  UNIQUE (revision, signature)
+);
+CREATE TABLE IF NOT EXISTS phone_check (
+  id INTEGER PRIMARY KEY CHECK (id=1),
+  observed_at TEXT NOT NULL,
+  outcome TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS spend (
   ts TEXT NOT NULL,
   backend TEXT NOT NULL,
@@ -79,6 +91,12 @@ CREATE INDEX IF NOT EXISTS spend_execute ON spend(backend, task_id) WHERE role='
 TIERS = ("auto", "local", "frontier", "agent")  # 'job' is reserved for internal schedules
 REPAIR = "panzer-repair"
 UI_SOAK = "night-elves-soak"
+UI_REPAIR = "night-elves-repair"
+# The controller owns its web children while the browser test is in progress.
+# Repairs and user-initiated reruns after the soak use the regular worker.
+ORDINARY = """NOT (source='web' AND EXISTS (
+    SELECT 1 FROM tasks AS parent WHERE parent.id=tasks.parent_id
+    AND parent.source='night-elves-soak' AND parent.status='running'))"""
 ACTIVE = ("planning", "running", "review")  # a run is working on it; hands off
 EDITABLE = ("queued", "failed", "cancelled")
 
@@ -192,6 +210,8 @@ def change(conn, task_id: int, allowed=EDITABLE, vision=False, **fields) -> None
         raise LookupError(f"no task #{task_id}")
     if t["tier"] == "job" and fields != {"status": "cancelled"}:
         raise ValueError("Scheduled jobs can only be cancelled or archived.")
+    if t["source"] == UI_REPAIR and fields != {"status": "cancelled"}:
+        raise ValueError("Night Elves repairs use the recorded failure and a fixed destination.")
     if t["source"] == REPAIR and (fields.get("push_target") or
             {"prompt", "criteria", "tier"} & fields.keys()):
         raise ValueError("Soak repairs have fixed instructions and a host-controlled publication policy.")
@@ -349,7 +369,8 @@ def next_task(conn, skip=(), now: str | None = None, due_only=False):
     if due_only:
         where += " AND run_after IS NOT NULL"
     return conn.execute(
-        f"SELECT * FROM tasks WHERE status='queued' AND source<>? AND (run_after IS NULL OR run_after<=?) {where}"
+        f"SELECT * FROM tasks WHERE status='queued' AND source<>? AND {ORDINARY} "
+        f"AND (run_after IS NULL OR run_after<=?) {where}"
         " ORDER BY override_hours DESC, run_after IS NULL, priority, id LIMIT 1",
         (UI_SOAK, now or iso(), *skip)).fetchone()
 
@@ -367,14 +388,14 @@ def requeue_stale(conn) -> int:
     """Tasks left mid-flight by a crashed run go back to the queue."""
     conn.execute("UPDATE tasks SET status='failed', publish_state='service_failed', updated_at=?, "
                  "last_error='GitHub verified. Studio installation was interrupted. Retry the service.' "
-                 "WHERE publish_state='installing'", (iso(),))
+                 f"WHERE publish_state='installing' AND {ORDINARY}", (iso(),))
     conn.execute("UPDATE tasks SET status='failed', publish_state='failed', updated_at=?, "
                  "last_error='Publishing was interrupted. Retry the reviewed commit to verify GitHub.' "
-                 "WHERE publish_state='sending'", (iso(),))
-    conn.execute("UPDATE tasks SET stage=NULL WHERE stage IS NOT NULL AND status NOT IN "
+                 f"WHERE publish_state='sending' AND {ORDINARY}", (iso(),))
+    conn.execute(f"UPDATE tasks SET stage=NULL WHERE {ORDINARY} AND stage IS NOT NULL AND status NOT IN "
                  "('planning','running','review')")
     cur = conn.execute("UPDATE tasks SET status='queued', updated_at=?, stage=NULL "
-                       "WHERE status IN ('planning','running','review') AND source<>?", (iso(), UI_SOAK))
+                       f"WHERE status IN ('planning','running','review') AND source<>? AND {ORDINARY}", (iso(), UI_SOAK))
     conn.commit()
     return cur.rowcount
 

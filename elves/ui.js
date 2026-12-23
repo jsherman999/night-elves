@@ -1,6 +1,25 @@
 // The forms and disclosures also work without JavaScript.
 (() => {
   const one = selector => document.querySelector(selector);
+  // An actual trusted iPhone can confirm the full route when the queue is open.
+  // Store only a timestamp and one result code. No task or device data is sent.
+  if (one('#phone-check') && /iPhone/.test(navigator.userAgent)) (async () => {
+    const key = 'elvesLastPhoneCheck';
+    if (Date.now() - Number(localStorage.getItem(key)) < 30*60*1000) return;
+    const outcome = async () => {
+      if (document.documentElement.scrollWidth > innerWidth + 1) return 'overflow';
+      for (const [path,selector,label] of [['/dashboard','h1','dashboard'],['/workflow','svg','workflow']]) {
+        const response = await fetch(path, {cache:'no-store'});
+        if (!response.ok || response.redirected) return label;
+        const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+        if (!doc.querySelector(selector) || doc.querySelector('form[action="/login"]')) return label;
+      }
+      return 'ok';
+    };
+    const result = await outcome().catch(() => 'connection');
+    const sent = await fetch('/soak/phone', {method:'POST',body:new URLSearchParams({outcome:result})});
+    if (sent.ok) localStorage.setItem(key,String(Date.now()));
+  })().catch(() => {});
   const local = one('#keep-local');
   if (local) {
     const target = one('#push_target'), form = local.form;
@@ -19,7 +38,8 @@
       try {
         const data = new FormData(form,event.submitter);
         const body = form.id === 'edit-task' ? new URLSearchParams(data) : data;
-        const response = await fetch(form.action, {method:'POST',headers:{Accept:'application/json'},body});
+        // The edit form has an input named "action" that shadows form.action.
+        const response = await fetch(form.getAttribute('action'), {method:'POST',headers:{Accept:'application/json'},body});
         const result = await response.json();
         if (!response.ok) throw Error(result.message || result.error || 'Check the destination and try again.');
         const dest = form.id === 'edit-task' ? location.pathname : '/';

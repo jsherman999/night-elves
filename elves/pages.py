@@ -218,7 +218,7 @@ def usage_line(t, u, short=False) -> str:
     return f"<p class=use>{' · '.join(bits)}</p>"
 
 def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, archived=None,
-         *, lan: bool = False, site="", app=False, trusted=False, automatic=False) -> str:
+         *, lan: bool = False, site="", app=False, trusted=False, automatic=False, phone_check=False) -> str:
     """found: [(task, snippet)] for the search q. archived: the archived tasks, when asked for."""
     waiting = sorted((t for t in rows if t["status"] == "queued"),
                      key=lambda t: (not t["override_hours"], t["run_after"] is None,
@@ -245,6 +245,8 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
               "<p class=access>LAN · Full control except GitHub publishing</p>" if lan else
               "<p class=access>Trusted Tailscale device</p>" if trusted else
               "<form method=post action=/logout><button class='quiet mini'>Sign out</button></form>")
+    if phone_check and trusted:
+        access += '<span hidden id=phone-check></span>'
     return page("Queue", f"""<div class=heading><h1>Queue</h1>{access}</div>
 <div class=home><details class=card id=new-task open>
 <summary>{icon('task')}New task</summary>
@@ -540,7 +542,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         if status == "queued" and not job:
             if not t["override_hours"]:
                 acts.append(button("now", "Run now"))
-        if status in ("failed", "cancelled", "done") and not job and not (release and status == "done"):
+        if status in ("failed", "cancelled", "done") and not job and t["source"] != db.UI_REPAIR and not (release and status == "done"):
             acts.append(button("retry", "Run again" if status == "done" else "Put back in the queue"))
         if t["archived"]:
             acts.append(button("unarchive", "Unarchive", "quiet"))
@@ -639,7 +641,10 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 <p>Retry this exact reviewed commit without running the coding agent again.
 <a href=/github>Check App access</a></p><button>{'Retry Studio service' if publication == 'service_failed' else 'Retry push only'}</button></form>"""
         main.append(f'<section class="card github"><h2>{label}</h2><p>{e(target)} · {commit}</p>{retry}</section>')
-    if job or repair or readonly or status not in db.EDITABLE:
+    if t["source"] == db.UI_REPAIR:
+        main.append(f'<p class=hint>Automatic repair for <a href="/t/{t["parent_id"]}">browser soak '
+                    f'#{t["parent_id"]}</a>. Requires a regression test, independent review and a fresh soak.</p>')
+    if job or repair or t["source"] == db.UI_REPAIR or readonly or status not in db.EDITABLE:
         about = f'<div class=read>{e(t["prompt"])}</div>'
         if t["criteria"]:
             about += f'<div class=label>Done when</div><div class=read>{e(t["criteria"])}</div>'
@@ -693,8 +698,12 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
 
     if job and t["source"] == db.UI_SOAK:
         side.append("<section class=card><h2>Night Elves browser soak</h2><p>Runs at 01:00 Studio time. "
-                    "A separate controller tests the phone interface, retries and a reviewed push to the "
-                    "dedicated test repository. Skipping one night leaves later nights scheduled.</p></section>")
+                    "A dedicated worker tests the phone interface, retries and a reviewed push to the "
+                    "test repository. Skipping one night leaves later nights scheduled.</p>"
+                    + (f'<p>{e(detail["phone"])}</p>' if detail and detail.get("phone") else "")
+                    + ("<p>" + " · ".join(f'<a href=/t/{i}>#{i} {e(kind)} · {e(state)}</a>'
+                       for i, kind, state in detail["children"]) + "</p>" if detail and detail.get("children") else "")
+                    + "</section>")
     elif job:
         side.append("<section class=card><h2>Nightly job</h2><p>100 bot games at 01:00 local time. "
                     "Each night has its own result. Skipping a night leaves later nights scheduled. "
@@ -705,7 +714,7 @@ def task(t, result: str | None, msg: str | None = None, raw: bool = False, shots
         where = (f"<a href='{e(elsewhere.rstrip('/'))}/t/{tid}'>the main site</a>"
                  if elsewhere else "the main site")
         side.append(f"<p class=hint>Read-only access. Open {where} to change this task.</p>")
-    elif not job and not repair and status not in db.ACTIVE:
+    elif not job and not repair and t["source"] != db.UI_REPAIR and status not in db.ACTIVE:
         ran = bool(result or t["last_error"] or t["feedback"])
         pending = bool(guide and guide["state"] == "pending")
         queued = status == "queued"
