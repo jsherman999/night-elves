@@ -2,7 +2,7 @@
 export async function explore(page, base, plan) {
   const button = name => page.getByRole('button', {name, exact:true});
   const input = id => page.locator('#' + id);
-  const issues = new Set(), controls = new Set(), steps = [];
+  const issues = new Set(), controls = new Set(), steps = [], touchHeights = {};
   let stage = 'start';
   const require = (ok, message) => { if (!ok) throw Error(message); };
   const step = s => { stage = s; steps.push(s); };
@@ -61,9 +61,19 @@ export async function explore(page, base, plan) {
     for (const flow of plan.flows) {
       await inspect('/');
       await page.locator('nav a.create').click();
+      if (flow === plan.flows[0]) {
+        await page.locator('details.permit summary').click();
+        for (const [name, selector] of Object.entries({
+          'Run now label':'label[for=override-hours]', 'Keep local label':'label:has(#keep-local)',
+          'Archive':'button.mini[aria-label^="Archive"]', 'New task':'nav a.create'
+        })) {
+          const box = await page.locator(selector).first().boundingBox();
+          require(box && box.height >= 44, 'phone target under 44px for ' + name);
+          touchHeights[name] = Math.round(box.height);
+        }
+      }
       if (plan.screenshot && flow === plan.flows[0]) {
         await input('prompt').fill(plan.prompt);
-        await page.locator('details.permit summary').click();
         await page.screenshot({path:plan.screenshot, fullPage:true});
       }
       step(flow);
@@ -135,6 +145,6 @@ export async function explore(page, base, plan) {
     }
     await inspect(path);
     require(await input('criteria').inputValue() === criteria, 'final edit missing');
-    return {steps:steps.length, issues:[...issues].slice(0,12), controls:[...controls].slice(0,55)};
+    return {steps:steps.length, touchHeights, issues:[...issues].slice(0,12), controls:[...controls].slice(0,55)};
   } catch (e) { throw Error(stage + ' — ' + e.message); }
 }

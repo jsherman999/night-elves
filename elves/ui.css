@@ -240,8 +240,10 @@ max-width:18em;overflow-wrap:break-word}
   button.expand { padding:3px 0 }
 }
 #new-task { scroll-margin:16px }
-#override-option label { display:flex; align-items:center; gap:10px; cursor:pointer }
-#override-hours { flex:none; width:18px; height:18px; min-height:0; margin:0; padding:0; accent-color:var(--accent) }
+#override-option label,details.permit label:has(#keep-local) {
+  display:flex; align-items:center; gap:10px; cursor:pointer; min-height:44px
+}
+#override-hours,#keep-local { flex:none; width:18px; height:18px; min-height:0; margin:0; padding:0; accent-color:var(--accent) }
 #new-task .fields>button { width:100% }
 #edit-task .clock-note { margin-top:-17px }
 .filelink:first-child { margin-top:0 }

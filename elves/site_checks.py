@@ -142,6 +142,8 @@ def ux_review(cfg, conn, tid, step, stats, image):
                  "confusing wording or unclear actions", "retry and scheduling friction"][tid % 4]
         reply = worker.call(name, tid, "usability", json.dumps(stats, ensure_ascii=False),
             f"Review this synthetic Night Elves UI. Look beyond the scripted checks, especially {focus}. "
+            "Use the measured phone touchHeights in CSS pixels including clickable labels. Never estimate "
+            "sizes from the image. Other layout warnings may be for desktop. "
             "Name up to two concrete visible usability problems with their precise location and suggested "
             "improvements. Do not invent faults. If none, say so. Use plain text under 90 words.", files=attachments)
         step(f"Advisory usability review ({name}) · " + " ".join(live.redact(reply).split())[:750])
