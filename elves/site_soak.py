@@ -52,7 +52,7 @@ def browser(cfg, cookie, operation, **args):
     request = dict(base=f"http://127.0.0.1:{cfg['web']['port']}", cookie=cookie,
                    operation=operation, **args)
     result = subprocess.run([studio.NODE, str(RUNNER)], input=json.dumps(request),
-                            text=True, capture_output=True, timeout=90,
+                            text=True, capture_output=True, timeout=150 if operation == "submit" else 90,
                             env={"PATH": studio.PATH, "HOME": str(Path.home())})
     if result.returncode:
         raise RuntimeError(f"Browser {operation} failed. " + live.redact(result.stderr.strip()[:450]))
@@ -186,7 +186,8 @@ def tick(cfg, conn, cookie, now):
         if cfg["jobs"]["night_elves_explore"]:
             from . import site_checks
             site_checks.exercise(cfg, conn, tid, step)
-        exercise(cfg, conn, tid, cookie, step)
+        with github_app.report_retries(step):
+            exercise(cfg, conn, tid, cookie, step)
     except Exception as exc:
         error = live.redact(str(exc))[:650] or type(exc).__name__
         with conn:

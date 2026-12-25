@@ -240,10 +240,25 @@ max-width:18em;overflow-wrap:break-word}
   button.expand { padding:3px 0 }
 }
 #new-task { scroll-margin:16px }
-#override-option label,details.permit label:has(#keep-local) {
+#override-option { margin:0; border:0; padding:0; min-inline-size:0 }
+#override-option legend { padding:0 }
+.timing { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; padding:4px;
+  background:var(--field); border-radius:11px; border:1px solid var(--line) }
+.timing label { display:flex; position:relative; align-items:center; justify-content:center;
+  min-height:44px; margin:0; font-size:13px; border-radius:7px; color:var(--mute) }
+.timing input { position:absolute; inset:0; opacity:0; height:100%; width:100%; margin:0; cursor:pointer }
+.timing label:has(:checked) { color:var(--accent); background:var(--soft); box-shadow:inset 0 0 0 1px var(--accent) }
+.timing label:has(:focus-visible) { outline:2px solid var(--accent); outline-offset:2px }
+#override-option .clock { margin-top:12px }
+#override-option:not(:has(#schedule-at:checked)) :is(.clock,#clock-hint),
+#override-option:not(:has(#nightly:checked)) #night-hint,
+#override-option:not(:has(#override-hours:checked)) #override-hint { display:none }
+#push-status:not(:empty) { display:block; font-weight:400; white-space:normal; overflow-wrap:anywhere }
+#push-status.detected { color:var(--accent); font-weight:600 }
+details.permit label:has(#keep-local) {
   display:flex; align-items:center; gap:10px; cursor:pointer; min-height:44px
 }
-#override-hours,#keep-local { flex:none; width:18px; height:18px; min-height:0; margin:0; padding:0; accent-color:var(--accent) }
+#keep-local { flex:none; width:18px; height:18px; min-height:0; margin:0; padding:0; accent-color:var(--accent) }
 #new-task .fields>button { width:100% }
 #edit-task .clock-note { margin-top:-17px }
 .filelink:first-child { margin-top:0 }

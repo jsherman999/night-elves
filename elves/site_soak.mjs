@@ -31,13 +31,14 @@ async function visit(page) {
     await page.selectOption('#tier', tier);
     await page.check('#override-hours');
     if (target) {
-      await page.locator('details.permit summary').click();
-      const lookup = page.waitForResponse(r => r.url() === base + '/github/suggest');
-      await button('Find repo and branch').click();
-      if (!(await lookup).ok()) throw Error('Could not resolve the test repository');
       await page.waitForFunction(t => document.querySelector('#push_target').value === t, target);
+      if (!(await page.locator('#push-status').innerText()).includes(target)) {
+        throw Error('The push destination was not visible before submission');
+      }
     }
-    const response = page.waitForResponse(r => r.url() === base + '/tasks' && r.request().method() === 'POST');
+    // The host may retry installation, token and repository requests before queuing.
+    const response = page.waitForResponse(r => r.url() === base + '/tasks' && r.request().method() === 'POST',
+                                          {timeout:115000});
     await button('Queue task').click();
     const r = await response;
     if (r.status() !== 201) throw Error((await r.json()).error || 'Submission failed');

@@ -1,12 +1,14 @@
 """Exercise host publishing with real Git and a local bare destination. No GitHub writes."""
 import http.client
+import io
 import json
 import re
 import subprocess
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 
 from test_elves import Base, Fake
 from elves import backends, db, github_app, pages, publish, push, web
@@ -31,6 +33,85 @@ class AppTest(Base):
     def register(self):
         with patch.object(github_app, "api", return_value=APP):
             github_app.register(self.cfg, "code")
+
+    def test_preflight_recovers_and_reports_only_safe_retry_details(self):
+        self.register()
+        self.enable_services()
+        install = dict(account={"login": "alice"}, id=5, app_id=12, permissions=github_app.PERMISSIONS)
+        notes = []
+        with patch.object(github_app, "jwt", return_value="private"), \
+                patch.object(github_app, "build_opener") as opener, patch("time.sleep") as sleep, \
+                github_app.report_retries(notes.append):
+            request = opener.return_value.open
+            request.side_effect = [
+                TimeoutError("private"), io.BytesIO(b"private truncated json"),
+                io.BytesIO(json.dumps(install).encode()), HTTPError("private", 503, "", {}, None),
+                io.BytesIO(b'{"token":"private"}'),
+                HTTPError("private", 429, "", {"Retry-After":"3"}, None),
+                io.BytesIO(b'{"full_name":"alice/demo","default_branch":"main"}'),
+            ]
+            self.assertEqual(publish.suggest(self.cfg, "alice/demo"), TARGET)
+            self.assertEqual(request.call_count, 7)
+            self.assertEqual(sleep.call_args_list, [call(1), call(2), call(1), call(3)])
+        self.assertEqual(len(notes), 4)
+        self.assertIn("attempt 3 of 3", notes[1])
+        self.assertNotIn("private", str(notes))
+
+    def test_limit_retries_and_never_replay_registration_or_permanent_errors(self):
+        with patch.object(github_app, "build_opener") as opener, patch("time.sleep") as sleep:
+            request = opener.return_value.open
+            request.side_effect = ConnectionResetError("private")
+            with self.assertRaisesRegex(github_app.AppError, "unreachable"):
+                github_app.api("/repos/alice/demo")
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            request.reset_mock()
+            sleep.reset_mock()
+            with self.assertRaises(github_app.AppError):
+                github_app.api("/app-manifests/private/conversions", body={})
+            request.assert_called_once()
+            for code in (401, 403, 404, 422, 429):
+                request.reset_mock()
+                request.side_effect = HTTPError("private", code, "private", {"Retry-After": "60"} if code == 429 else {}, None)
+                with self.assertRaisesRegex(github_app.AppError, f"HTTP {code}") as raised:
+                    github_app.api("/repos/alice/demo")
+                self.assertNotIn("private", str(raised.exception))
+                request.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_transient_git_reads_retry_without_replaying_writes(self):
+        failed = subprocess.CompletedProcess([], 128, "", "fatal: Could not resolve host: github.com")
+        ok = subprocess.CompletedProcess([], 0, "ok", "")
+        for command in ("fetch", "ls-remote", "push"):
+            with patch("subprocess.run", side_effect=[failed, ok]), patch("time.sleep") as sleep:
+                result = publish._git(self.tmp, command, token="private")
+                self.assertEqual(result.returncode, 128 if command == "push" else 0)
+                self.assertEqual(sleep.call_count, int(command != "push"))
+
+    def test_interrupted_push_checks_head_before_replaying_reviewed_commit(self):
+        oid, ref, saved = "a"*40, "refs/heads/main", "review-1234"
+        (publish.store() / saved).mkdir(parents=True)
+        def ok(output):
+            return subprocess.CompletedProcess([], 0, output, "")
+        matched = ok(oid + "\t" + ref)
+        failed = subprocess.CompletedProcess([], 128, "", "connection reset by peer")
+        refused = subprocess.CompletedProcess([], 1, "", "remote rejected")
+        for responses, pushes, verified in [
+            ([failed, matched], 1, True), ([failed, ok(""), ok(""), matched], 2, True),
+            ([failed, failed], 1, False), ([refused, ok("")], 1, False),
+            ([failed, ok("")] * 3, 3, False),
+        ]:
+            with patch.object(publish, "_git", side_effect=[ok(oid), *responses]) as git, \
+                    patch.object(github_app, "token", return_value="private"), patch("time.sleep"):
+                if verified:
+                    self.assertIn("verified", publish.send(self.cfg, TARGET, oid, saved))
+                else:
+                    with self.assertRaises(publish.PublishError):
+                        publish.send(self.cfg, TARGET, oid, saved)
+                self.assertEqual([c.args[1] for c in git.call_args_list], ["rev-parse"] + ["push", "ls-remote"]*pushes)
+                for c in git.call_args_list[1::2]:
+                    self.assertEqual(c.args[-1], oid + ":" + ref)
+                    self.assertNotIn("--force", c.args)
 
     def test_credentials_and_scope(self):
         self.register()
@@ -343,6 +424,43 @@ class AppTest(Base):
             self.assertIsNone(db.get(conn, 1)["studio_service"])
             self.assertEqual(db.get(conn, 1)["push_target"], TARGET)
         self.assertEqual(self.request("/tasks", dict(prompt="hello", push_target="eve/demo@main"))[0], 400)
+
+    def test_preview_follows_intent_and_submission_checks_for_changed_destination(self):
+        self.enable_services()
+        self.serve(lan=True)
+        def preview(prompt, status=200):
+            code, data, _ = self.request("/github/suggest", dict(prompt=prompt, automatic=True))
+            self.assertEqual(code, status, data)
+            return json.loads(data).get("target")
+        with patch.object(publish, "suggest", return_value="alice/demo@stable") as suggest:
+            self.assertEqual(preview("! agent: Push to alice/demo@feature/v2."), "alice/demo@feature/v2")
+            for prompt in ("Read alice/demo", "Don't push to alice/demo", "Example: push to alice/demo"):
+                self.assertIsNone(preview(prompt))
+            preview("Push to alice/demo or alice/other", 400)
+            suggest.assert_not_called()
+            self.assertEqual(preview("Push to alice/demo"), "alice/demo@stable")
+            suggest.assert_called_once()
+            code, data, _ = self.request("/tasks", dict(prompt="Push to alice/demo", push_preview=TARGET))
+            self.assertEqual(code, 400)
+            self.assertIn("destination changed", data)
+            with db.connect(self.cfg["paths"]["db"]) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+
+    def test_schedule_modes_and_legacy_phone_shorthand(self):
+        self.serve(lan=True)
+        self.assertEqual(self.request("/tasks", dict(prompt="test", schedule="at"))[0], 400)
+        for payload, timed, immediate in [
+            (dict(schedule="nightly", at="2pm"), False, False),
+            (dict(schedule="at", at="2pm"), True, False),
+            (dict(schedule="now", at="old time"), True, True),
+            (dict(prompt="at 2pm test"), True, False),
+            (dict(override_hours="1"), True, True),
+        ]:
+            code, data, _ = self.request("/tasks", {"prompt":"test", **payload})
+            self.assertEqual(code, 201, data)
+            with db.connect(self.cfg["paths"]["db"]) as conn:
+                task = db.get(conn, json.loads(data)["id"])
+                self.assertEqual((bool(task["run_after"]), bool(task["override_hours"])), (timed, immediate))
 
     def test_push_form_distinguishes_new_task_from_edit_and_run_now(self):
         self.enable_services()

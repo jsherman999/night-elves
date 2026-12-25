@@ -201,8 +201,15 @@ remove a scheduled time and leave the task for the nightly run.
 
 ### Run now
 
-On **Queue → New task**, check **Run now**. On an existing queued task, open
-its number and tap **Run now**. The worker checks every minute, prioritizes
+On **Queue → New task**, choose when the worker should pick up your task.
+
+- **Nightly** joins the regular 1 AM queue on the Studio. This is the default.
+- **Schedule** opens a required time field. Enter a Studio time such as
+  `2pm` or a full date and time. Model hours still apply.
+- **Run now** makes the task due immediately, even outside model hours.
+
+On an existing queued task, open its number and tap **Run now**.
+The worker checks every minute, prioritizes
 these requests, and ignores backend hours for the next attempt. It finishes
 any active job first. This works for all ordinary tiers, including GitHub
 pushes. The equivalent commands are `elf add --now 'task'` and `elf edit ID --now`.
@@ -395,6 +402,7 @@ the token (HttpOnly, SameSite=Strict, Secure over HTTPS), so changing
 |---|---|
 | `POST /tasks` `{"prompt", "priority", "tier", "at", "criteria", "from", "push_target"}` | queue a task (`criteria`: done when; `from`: `"9, 12"` or `[9, 12]`) |
 | `POST /tasks` `{"prompt":"…","tier":"auto","override_hours":true}` | make the next attempt due now outside normal hours, omitting `at` |
+| `POST /tasks` `{"prompt":"…","schedule":"at","at":"2pm"}` | choose the browser's `nightly`, `at` or `now` mode. Only `at` needs a time. Inline phone times still work with the nightly default. |
 | `POST /tasks` as `multipart/form-data`, same fields plus `files` | queue a task with files |
 | `GET /tasks` | the latest 100 tasks |
 | `GET /tasks?q=3b2+emulator` | tasks whose prompt or result has every word, each with a `snippet` |
@@ -404,6 +412,7 @@ the token (HttpOnly, SameSite=Strict, Secure over HTTPS), so changing
 | `POST /tasks/<id>` `{"action": "now" \| "cancel" \| "retry"}` | run it immediately outside model hours, cancel it, requeue it |
 | `POST /tasks/<id>` `{"action":"override_hours"}` | backward-compatible alias for now |
 | `POST /github/suggest` `{"prompt": "..."}` | suggest a default branch without approving a push (App mode) |
+| `POST /github/suggest` `{"prompt":"…","automatic":true}` | preview the destination of a direct push instruction. Returns a null target for local work. |
 | `POST /tasks/<id>` `{"action":"publish","target":"owner/repo@branch","oid":"..."}` | retry a failed App push for this exact reviewed commit |
 | `POST /tasks/<id>` `{"action": "archive" \| "unarchive"}` | take a finished task off the recent list, or put it back |
 
@@ -1166,13 +1175,28 @@ cannot resolve a push request, the form keeps the draft and asks for a
 destination before the worker spends any model time. A link alone, a code
 example, previous results and model output grant no permission.
 
-Use **GitHub destination** to set the target explicitly, or select **Keep
-local** to skip publishing even if the instructions mention a push. A saved
+The **GitHub destination** below the prompt previews the detected repository
+and branch as you type. An explicit branch can be previewed on the Studio
+without contacting GitHub. An omitted branch needs a default branch lookup.
+Queuing rechecks the destination and App access. If the preview no longer
+matches, the draft stays open for correction.
+
+Expand **GitHub destination** to type a manual override, look up the default
+branch for one repository in the prompt, or select **Keep local** to skip
+publishing even if the instructions mention a push. A saved
 destination survives edits, retries and handoffs. Changing repositories
 requires updating the destination. Each new commit must pass checks and
 independent review. Use **Run now with push** to supply a missing target on
 a failed task and start another attempt. Direct LAN controls also need
 `push.lan_prompt_targets = true`. Both prompt settings default to off.
+
+The Studio retries temporary GitHub App lookup, token, fetch and branch-read
+failures up to twice, normally after one and two seconds. Short GitHub
+`Retry-After` delays of up to five seconds take precedence. Longer delays,
+permission errors and rejected branches stop the operation. After an
+interrupted push the worker checks the remote branch first. It retries only
+the same reviewed commit if the branch can be read and does not match.
+No new task or review is created by these retries.
 
 The CLI accepts `--push-to` and `--keep-local`. The JSON API accepts
 `push_target` and `keep_local`. With automatic targeting off, **Authorize a

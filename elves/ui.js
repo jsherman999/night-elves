@@ -20,10 +20,10 @@
     const sent = await fetch('/soak/phone', {method:'POST',body:new URLSearchParams({outcome:result})});
     if (sent.ok) localStorage.setItem(key,String(Date.now()));
   })().catch(() => {});
-  const local = one('#keep-local');
+  const local = one('#keep-local'), target = one('#push_target');
+  let preview = '';
   if (local) {
-    const target = one('#push_target'), form = local.form;
-    target.addEventListener('input', () => { if (target.value.trim()) local.checked = false; });
+    const form = local.form;
     // Preserve the draft, files and destination when a preflight check rejects the request.
     const error = document.createElement('p');
     error.className = 'alert';
@@ -37,6 +37,11 @@
       error.hidden = true;
       try {
         const data = new FormData(form,event.submitter);
+        // A preview isn't a manual override. Recheck the submitted prompt and App access.
+        if (preview && target.value === preview) {
+          data.set('push_target', '');
+          data.set('push_preview', preview);
+        }
         const body = form.id === 'edit-task' ? new URLSearchParams(data) : data;
         // The edit form has an input named "action" that shadows form.action.
         const response = await fetch(form.getAttribute('action'), {method:'POST',headers:{Accept:'application/json'},body});
@@ -54,38 +59,84 @@
     });
   }
   const suggest = one('#suggest-push');
-  if (suggest) suggest.addEventListener('click', async () => {
-    const status = one('#push-status'), target = one('#push_target'), prompt = one('#prompt');
-    const original = prompt.value, oldTarget = target.value;
-    suggest.disabled = true;
-    status.textContent = 'Checking the default branch on GitHub…';
-    try {
-      const response = await fetch('/github/suggest', {
-        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt:original})
-      });
-      const data = await response.json();
-      if (!response.ok) throw Error(data.error || 'Sign in again or enter the target manually.');
-      if (original !== prompt.value || oldTarget !== target.value) throw Error('The form changed. Try again.');
-      target.value = data.target;
-      target.dispatchEvent(new Event('input', {bubbles:true}));
-      const tier = one('#tier');
-      tier.value = 'agent';
-      tier.dispatchEvent(new Event('change', {bubbles:true}));
-      status.textContent = 'Check the repository and branch before submitting. This lookup only fills in the form.';
-    } catch (error) {
-      status.textContent = error.message;
-    } finally {
+  if (suggest) {
+    const status = one('#push-status'), prompt = one('#prompt');
+    const hint = status.textContent;
+    let version = 0, timer;
+    function cancel() {
+      ++version;
+      clearTimeout(timer);
       suggest.disabled = false;
+      status.classList.remove('detected');
     }
-  });
+    async function lookup(automatic) {
+      const current = version, original = prompt.value, oldTarget = target.value;
+      suggest.disabled = !automatic;
+      status.textContent = automatic ? 'Checking the prompt…' : 'Checking the default branch on GitHub…';
+      try {
+        const response = await fetch('/github/suggest', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({prompt:original,automatic,editing:target.form.id === 'edit-task'})
+        });
+        const data = await response.json();
+        if (current !== version || original !== prompt.value || oldTarget !== target.value) return;
+        if (!response.ok) throw Error(data.error || 'Check the destination.');
+        if (!data.target) { status.textContent = hint; return; }
+        target.value = data.target;
+        if (automatic) {
+          preview = data.target;
+          status.textContent = 'From prompt · ' + preview;
+          status.classList.add('detected');
+        } else {
+          target.dispatchEvent(new Event('input', {bubbles:true}));
+          const tier = one('#tier');
+          tier.value = 'agent';
+          tier.dispatchEvent(new Event('change', {bubbles:true}));
+        }
+      } catch (error) {
+        if (current === version) status.textContent = error.message;
+      } finally {
+        if (current === version) suggest.disabled = false;
+      }
+    }
+    function refresh() {
+      cancel();
+      if (preview && target.value === preview) target.value = '';
+      preview = '';
+      if (local?.checked) {
+        status.textContent = 'Keep local · no GitHub push';
+        suggest.disabled = true;
+      } else if (target.value.trim()) {
+        status.textContent = (target.value === target.defaultValue ? 'Saved · ' : 'Manual override · ') + target.value;
+      } else if (target.defaultValue) {
+        status.textContent = 'Keeping ' + target.defaultValue + '. Select Keep local to remove it.';
+      } else {
+        status.textContent = hint;
+        if (local && /\bpush(?:es)?\b/i.test(prompt.value)) {
+          timer = setTimeout(() => lookup(true), 400);
+        }
+      }
+    }
+    prompt.addEventListener('input', refresh);
+    target.addEventListener('input', () => {
+      preview = '';
+      if (local && target.value.trim()) local.checked = false;
+      refresh();
+    });
+    local?.addEventListener('change', refresh);
+    target.form.addEventListener('reset', () => { cancel(); requestAnimationFrame(refresh); });
+    suggest.addEventListener('click', () => { cancel(); lookup(false); });
+    addEventListener('pageshow', refresh);
+    refresh();
+  }
   const compose = one('#new-task');
   if (compose) {
-    const override = one('#override-hours'), time = one('#at');
+    const scheduled = one('#schedule-at'), time = one('#at');
     const syncHours = () => {
-      time.disabled = override.checked;
-      one('.clock-note').hidden = override.checked;
+      time.disabled = !scheduled.checked;
+      time.required = scheduled.checked;
     };
-    override.addEventListener('change', syncHours);
+    one('#override-option').addEventListener('change', syncHours);
     addEventListener('pageshow', syncHours);
     syncHours();
     const reveal = () => {

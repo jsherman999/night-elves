@@ -138,28 +138,45 @@ def settings(t=None):
         if t["run_after"]:
             at = f"{local(t['run_after']):%Y-%m-%d %H:%M}"
     compact = t is None
-    clock = f"""<div><label for=at>Run at <span class=optional>(optional)</span></label>
-<input id=at name=at value="{e(at)}" placeholder="Nightly run" aria-describedby=clock-hint></div>"""
+    clock = f"""<div class=clock><label for=at>Run at <span class=optional>(Studio time)</span></label>
+<input id=at name=at value="{e(at)}" placeholder="2pm or YYYY-MM-DD 14:00" aria-describedby=clock-hint></div>"""
+    timing = f"""<fieldset id=override-option><legend class=label>When to run</legend>
+<div class=timing>
+<label for=nightly><input type=radio name=schedule id=nightly value=nightly checked>Nightly</label>
+<label for=schedule-at><input type=radio name=schedule id=schedule-at value=at>Schedule</label>
+<label for=override-hours><input type=radio name=schedule id=override-hours value=now>Run now</label>
+</div>{clock}
+<div aria-live=polite>
+<p class=hint id=night-hint>Join the 1 AM nightly queue (Studio time).</p>
+<p class=hint id=clock-hint>A time alone means its next occurrence. Model hours still apply.</p>
+<p class=hint id=override-hint>Start as soon as the worker is free, even outside model hours. The worker checks every minute.</p>
+</div></fieldset>""" if compact else (
+        '<div class=clock-note><p class=hint id=clock-hint>Leave blank for the 1 AM nightly queue. '
+        'A time alone means its next occurrence on the Studio.</p></div>')
     return f"""<div><div class={'two' if compact else 'settings'}>
 <div><label for=tier>Tier</label>{tier_select(tier)}</div>
 <div><label for=priority>Priority <span class=optional>(1 first)</span></label>
 <input id=priority name=priority type=number min=1 max=9 value={priority} required></div>
 {'' if compact else clock}</div>{tier_help(tier)}</div>
-<div class=clock-note>{clock if compact else ''}<p class=hint id=clock-hint>For the nightly run, leave the time blank. You can also enter 2pm or 2026-12-20 07:05.</p></div>"""
+{timing}"""
 
 def push_field(lan=False, site="", app=False, tid=None, *, automatic=False, target="", local=False):
     if lan:
         path = f"/t/{tid}" if tid else "/#new-task"
         where = f'<a href="{e(site.rstrip("/") + path)}">the main site</a>' if site else "the main site"
         return f'<p class=hint>Open {where} to authorize a GitHub push.</p>'
-    lookup = """<p class=hint>Include one GitHub repository in the prompt to look up its default branch.
-<a href=/github>GitHub App settings</a></p>
-<button type=button class=quiet id=suggest-push>Find repo and branch</button>
-<p class=hint role=status id=push-status></p>""" if app else ""
+    lookup = ""
+    status = ""
+    if app:
+        hint = ('Auto and Agent recognize “Push to owner/repo”. A link alone keeps work local.' if automatic else
+                'Include one repository in the prompt to find its default branch.')
+        status = f'<span class=hint role=status id=push-status>{hint}</span>'
+        lookup = ('<button type=button class=quiet id=suggest-push>Use default branch</button>'
+                  + ('' if automatic else ' <a href=/github>GitHub App settings</a>'))
     choice = ""
     if automatic:
-        help_text = ("An explicit destination takes priority. Night Elves keeps it across edits and retries. "
-                     "Each push requires tests and independent review.")
+        help_text = ("Edit the destination to override the prompt. A saved destination carries over to retries. "
+                     "Pushes require tests and independent review.")
         choice = ('<input type=hidden name=push_options value=1>'
                   '<label><input type=checkbox name=keep_local id=keep-local value=1'
                   + (' checked' if local else '') + '> Keep local · skip GitHub publishing</label>')
@@ -168,9 +185,10 @@ def push_field(lan=False, site="", app=False, tid=None, *, automatic=False, targ
                      "Saving with a blank field clears permission.")
     else:
         help_text = "Enter a target to authorize one push for an agent task. Leave blank to keep changes local."
-    return f"""<details class=permit{' open' if target or local else ''}><summary>{'GitHub destination' if automatic else 'Authorize a GitHub push'}</summary>{lookup}
-<label for=push_target>{help_text}</label>
-<input id=push_target name=push_target value="{e(target or '')}" placeholder="owner/repo@branch" autocomplete=off>{choice}</details>"""
+    return f"""<details class=permit{' open' if target or local else ''}><summary>{'GitHub destination' if automatic else 'Authorize a GitHub push'}{status}</summary>
+<label for=push_target>Repository and branch</label>
+<input id=push_target name=push_target value="{e(target or '')}" placeholder="owner/repo@branch" autocomplete=off aria-describedby=target-help>
+<p class=hint id=target-help>{help_text}</p>{lookup}{choice}</details>"""
 
 def duration(secs) -> str:
     if secs is None:
@@ -252,19 +270,14 @@ def home(rows, msg: str | None = None, usage=None, q: str = "", found=None, arch
 <summary>{icon('task')}New task</summary>
 <form method=post action=/tasks class=fields enctype=multipart/form-data>
 {text_field('prompt','Prompt',placeholder='What should the elves do?',required=True,rows=4,cap=10)}
+{push_field(lan and not automatic, site, app, automatic=automatic)}
 {text_field('criteria','Done when',placeholder='How should the result be checked?',rows=2,cap=6)}
 {settings()}
-{'<p class=hint>Auto and Agent recognize “Push to owner/repo”. A link alone keeps the work local. Use GitHub destination to choose a branch or stay local.</p>' if automatic else ''}
-<div id=override-option><label for=override-hours>
-<input type=checkbox id=override-hours name=override_hours value=1 aria-describedby=override-hint>
-Run now</label>
-<p class=hint id=override-hint>Start as soon as the worker is free, even outside model hours.</p></div>
 <div><label for=from>Use results from earlier tasks</label>
 <input name=from id=from placeholder="Task numbers, e.g. 9, 12"></div>
 <div><label for=files>Attachments <span class=optional>(up to {attachments.MAX_FILES})</span></label>
 <input id=files name=files type=file multiple>
 <p class=hint>Use the agent tier for large files and archives. Images and PDFs need a vision model.</p></div>
-{push_field(lan and not automatic, site, app, automatic=automatic)}
 <button>Queue task</button></form></details>
 <div class=queue>
 <form method=get action=/ class=search role=search>

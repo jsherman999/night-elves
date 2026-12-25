@@ -1,6 +1,8 @@
 """Host-only GitHub App registration, installation discovery and single-repo credentials."""
 from __future__ import annotations
-import base64, json, os, re, stat, subprocess, tempfile, time
+import base64, json, logging, os, re, stat, subprocess, tempfile, time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
@@ -8,6 +10,36 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 PERMISSIONS = {"contents": "write", "workflows": "write"}
+RETRY_DELAYS = (1, 2)
+_report = ContextVar("github_retry_report", default=None)
+
+
+@contextmanager
+def report_retries(report):
+    """Attach safe retry events to the current soak without mixing concurrent tasks."""
+    token = _report.set(report)
+    try:
+        yield
+    finally:
+        _report.reset(token)
+
+
+def retry(attempt, reason, after=None):
+    """Back off briefly. Never log a URL, response body or exception text."""
+    if attempt >= len(RETRY_DELAYS):
+        return False
+    delay = RETRY_DELAYS[attempt]
+    if after is not None:
+        # A longer or date-based Retry-After must not be shortened to fit our budget.
+        if not re.fullmatch(r"[0-5]", after.strip()):
+            return False
+        delay = max(delay, int(after))
+    message = f"GitHub {reason}. Retrying in {delay}s (attempt {attempt + 2} of {len(RETRY_DELAYS) + 1})."
+    logging.getLogger(__name__).warning(message)
+    if report := _report.get():
+        report(message)
+    time.sleep(delay)
+    return True
 
 
 class AppError(ValueError):
@@ -55,19 +87,30 @@ def api(route, token=None, body=None):
         headers["Authorization"] = "Bearer " + token
     req = Request("https://api.github.com" + route, headers=headers,
                   data=None if body is None else json.dumps(body).encode())
-    try:
-        with build_opener(_NoRedirect).open(req, timeout=20) as response:
-            data = json.load(response)
-            if not isinstance(data, dict):
-                raise AppError("Unexpected GitHub response.")
-            return data
-    except HTTPError as exc:
-        msg = {401: "Check the App key and Studio clock.", 403: "Check App permissions.",
-               404: "Check the App installation and selected repositories.",
-               422: "Check the repository selection and App permissions."}.get(exc.code, "Try again.")
-        raise AppError(f"GitHub returned HTTP {exc.code}. {msg}") from None
-    except (OSError, ValueError, HTTPException):
-        raise AppError("GitHub is unreachable or sent an invalid response.") from None
+    # Never replay a one-use App registration or an arbitrary write.
+    replay = body is None or re.fullmatch(r"/app/installations/\d+/access_tokens", route)
+    opener = build_opener(_NoRedirect)
+    attempt = 0
+    while True:
+        try:
+            with opener.open(req, timeout=8 if replay else 20) as response:
+                data = json.load(response)
+                if not isinstance(data, dict):
+                    raise ValueError
+                return data
+        except HTTPError as exc:
+            exc.close()
+            after = (exc.headers or {}).get("Retry-After")
+            transient = exc.code in (408, 429, 500, 502, 503, 504)
+            if not (replay and transient and retry(attempt, f"HTTP {exc.code}", after)):
+                msg = {401: "Check the App key and Studio clock.", 403: "Check App permissions.",
+                       404: "Check the App installation and selected repositories.",
+                       422: "Check the repository selection and App permissions."}.get(exc.code, "Try again.")
+                raise AppError(f"GitHub returned HTTP {exc.code}. {msg}") from None
+        except (OSError, ValueError, HTTPException):
+            if not replay or not retry(attempt, "connection or response failed"):
+                raise AppError("GitHub is unreachable or sent an invalid response.") from None
+        attempt += 1
 
 
 def _identity(cfg, data):

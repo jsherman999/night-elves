@@ -27,7 +27,7 @@ export async function explore(page, base, plan) {
     stats.warnings.forEach(s => issues.add(s));
   };
   const queue = async (text, expected=201) => {
-    await input('prompt').fill(text);
+    if (await input('prompt').inputValue() !== text) await input('prompt').fill(text);
     const reply = page.waitForResponse(r => r.url() === base + '/tasks' && r.request().method() === 'POST');
     await button('Queue task').click();
     const response = await reply;
@@ -53,6 +53,11 @@ export async function explore(page, base, plan) {
   page.on('dialog', d => d.accept());
   page.setDefaultTimeout(6000);
   const target = 'alice/night-elves-soak@main';
+  const preview = async (text, expected) => {
+    await input('prompt').fill(text);
+    await page.waitForFunction(t => document.querySelector('#push_target').value === t, expected);
+    require((await input('push-status').innerText()).includes(expected), 'destination preview missing');
+  };
   try {
     for (const width of plan.widths) {
       await page.setViewportSize({width,height:844});
@@ -64,6 +69,7 @@ export async function explore(page, base, plan) {
       if (flow === plan.flows[0]) {
         await page.locator('details.permit summary').click();
         for (const [name, selector] of Object.entries({
+          'Nightly label':'label[for=nightly]', 'Schedule label':'label[for=schedule-at]',
           'Run now label':'label[for=override-hours]', 'Keep local label':'label:has(#keep-local)',
           'Archive':'button.mini[aria-label^="Archive"]', 'New task':'nav a.create'
         })) {
@@ -73,7 +79,7 @@ export async function explore(page, base, plan) {
         }
       }
       if (plan.screenshot && flow === plan.flows[0]) {
-        await input('prompt').fill(plan.prompt);
+        await preview(plan.prompt, target);
         await page.screenshot({path:plan.screenshot, fullPage:true});
       }
       step(flow);
@@ -85,6 +91,40 @@ export async function explore(page, base, plan) {
         const task = await queue('Edit this file and push to main.');
         require(!task.push_target && task.files === 1,'Keep local or attachment failed');
       } else if (flow === 'destination') {
+        const permit = page.locator('details.permit');
+        if (!await permit.evaluate(el => el.open)) await permit.locator('summary').click();
+        await preview('Push to alice/night-elves-soak@feature/demo.', 'alice/night-elves-soak@feature/demo');
+        await input('prompt').fill('Read alice/night-elves-soak.');
+        require(!(await input('push_target').inputValue()),'removed push kept a stale destination');
+        // Deliver an old lookup after the user opts out. It must not re-enable a push.
+        const url = base + '/github/suggest';
+        let release;
+        const paused = new Promise(resolve => { release = resolve; });
+        await page.route(url, async route => {
+          await paused;
+          await route.fulfill({json:{target}});
+        }, {times:1});
+        const requested = page.waitForRequest(url), finished = page.waitForResponse(url);
+        await input('prompt').fill('Push to alice/night-elves-soak.');
+        await requested;
+        await input('keep-local').check();
+        release();
+        await (await finished).finished();
+        await input('prompt').fill('Read alice/night-elves-soak.');
+        require(await input('keep-local').isChecked() && !(await input('push_target').inputValue()),
+                'late preview overrode Keep local');
+        await input('keep-local').uncheck();
+        await button('Use default branch').click();
+        await page.waitForFunction(t => document.querySelector('#push_target').value === t, target);
+        await input('push_target').fill('alice/night-elves-soak@manual');
+        await input('prompt').fill(plan.prompt);
+        require((await input('push-status').innerText()).includes('@manual'), 'manual destination was overwritten');
+        await input('push_target').fill('');
+        await preview(plan.prompt, target);
+        await input('keep-local').check();
+        require(!(await input('push_target').inputValue()),'Keep local retained the preview');
+        await input('keep-local').uncheck();
+        await preview(plan.prompt, target);
         const task = await queue(plan.prompt);
         require(task.push_target === target,'prompt did not select the expected repository');
         await inspect('/t/' + task.id);
@@ -99,10 +139,14 @@ export async function explore(page, base, plan) {
         await submit('Save changes');
         require(await input('keep-local').isChecked() && !(await input('push_target').inputValue()),'opt-out lost');
       } else if (flow === 'lifecycle') {
+        require(await input('nightly').isChecked() && !await input('at').isVisible(), 'nightly default unclear');
+        await input('schedule-at').check();
+        require(await input('at').evaluate(el => el.required),'schedule time not required');
         await input('at').fill('11:59pm');
         await input('override-hours').check();
-        require(await input('at').isDisabled(),'Run now kept scheduled time active');
-        await input('override-hours').uncheck();
+        require(await input('at').isDisabled() && !await input('at').isVisible() &&
+                await input('override-hint').isVisible(),'Run now kept scheduled time active');
+        await input('schedule-at').check();
         const task = await queue('Queue exercise ' + plan.seed + ' ' + 'word'.repeat(40));
         require(task.run_after,'scheduled task has no time');
         await inspect('/t/' + task.id);

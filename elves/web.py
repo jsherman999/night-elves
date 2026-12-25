@@ -206,6 +206,12 @@ def live_json(cfg: dict, conn, tid: int, query: dict) -> dict | None:
     return {"id": tid, "status": t["status"], "stage": where, "text": text, "next": nxt,
             "skipped": skipped}
 
+def check_preview(fields, submitted):
+    preview = submitted.get("push_preview")
+    if preview and preview != fields.get("push_target"):
+        raise ValueError("The GitHub destination changed. Check the prompt or enter the destination again.")
+
+
 def act(cfg: dict, conn, tid: int, d: dict, *, trusted=True) -> str:
     """One change to a task from the web: save, now, override_hours, cancel, retry, archive,
     unarchive, resubmit (put it back with more instructions) or guide (ask a frontier model
@@ -285,6 +291,7 @@ def act(cfg: dict, conn, tid: int, d: dict, *, trusted=True) -> str:
                        automatic=d.get("push_options") == "1" or d.get("keep_local") is False)
     elif d.get("queue_push"):
         publish.intake(cfg, fields.get("prompt", current["prompt"]), fields)
+    check_preview(fields, d)
     if d.get("queue_push"):
         if not fields.get("push_target") or not cfg["push"].get("github_app"):
             raise ValueError("Choose one GitHub push target before queueing.")
@@ -759,7 +766,14 @@ def make_handler(cfg: dict, token: str | None):
                 if not local_push and (lan or not token or not publishing["app"] or not self._authed()):
                     return self._send(403, BAD_TOKEN)
                 try:
-                    target = publish.suggest(cfg, str(d.get("prompt") or ""))
+                    prompt = str(d.get("prompt") or "")
+                    if d.get("automatic") is True:
+                        if not publish.standing(cfg, lan):
+                            return self._send(403, BAD_TOKEN)
+                        text = prompt if d.get("editing") is True else parse_inline(prompt)[0]
+                        target = publish.prompt_target(cfg, text, preview=True)
+                    else:
+                        target = publish.suggest(cfg, prompt)
                     return self._send(200, {"target": target})
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
@@ -776,8 +790,15 @@ def make_handler(cfg: dict, token: str | None):
                         refs = attachments.parse_refs([*refs, d.get("from") or ""])
                         if d.get("tier") not in (None, "", "auto"):
                             tier = d["tier"]
-                        after = run_after(d.get("at") or at)
-                        override = d.get("override_hours") in (True, "1")
+                        schedule = d.get("schedule")
+                        override = schedule == "now" or d.get("override_hours") in (True, "1")
+                        if schedule == "at" and not str(d.get("at") or "").strip():
+                            raise ValueError("Enter a time or choose Nightly.")
+                        # Preserve inline phone shorthand and older clients without a selector.
+                        if schedule == "now":
+                            after = None
+                        else:
+                            after = run_after(at if schedule == "nightly" else d.get("at") or at)
                         kw = dict(source="web", tier=tier, run_after=after, override_hours=override,
                                   priority=int(d.get("priority") or priority),
                                   criteria=str(d.get("criteria") or ""), push_target=d.get("push_target"))
@@ -788,6 +809,7 @@ def make_handler(cfg: dict, token: str | None):
                             kw["parent_id"] = site_soak.authenticate(conn, session, parent, text, tier)
                         if token or lan:
                             publish.intake(cfg, text, kw, lan=lan, local=d.get("keep_local") in ("1", True))
+                        check_preview(kw, d)
                         tid, nfiles = queue(cfg, conn, text, staged, refs, **kw)
                     except (ValueError, OSError) as e:
                         if self._wants_json():

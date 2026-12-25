@@ -100,6 +100,17 @@ def discard(saved):
         shutil.rmtree(store() / saved, ignore_errors=True)
 
 
+def _transient(result):
+    """Match Git transport errors only. Refusals and branch conflicts are final."""
+    error = (result.stderr or "").lower()
+    if not result.returncode or any(word in error for word in (
+            "denied", "rejected", "authentication failed", "non-fast-forward", "not found")):
+        return False
+    return bool(re.search(r"could not resolve host|failed to connect|connection (?:reset|timed out)|"
+                          r"operation timed out|early eof|remote end hung up|"
+                          r"(?:returned error: |http )(?:408|500|502|503|504)\b", error))
+
+
 def _git(repo, *args, token=None):
     # No user helpers, url rewrites, inherited headers, askpass, hooks or redirects.
     env = {"PATH": "/opt/homebrew/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
@@ -112,8 +123,14 @@ def _git(repo, *args, token=None):
         auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
         env["ELVES_HTTP_AUTH"] = "Authorization: Basic " + auth
         flags.append("--config-env=http.https://github.com/.extraHeader=ELVES_HTTP_AUTH")
-    return subprocess.run(["git", *flags, *args], cwd=repo, env=env, capture_output=True,
-                          stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=push.GIT_TIMEOUT)
+    attempt = 0
+    while True:
+        result = subprocess.run(["git", *flags, *args], cwd=repo, env=env, capture_output=True,
+                                stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=push.GIT_TIMEOUT)
+        if not (token and args[0] in ("ls-remote", "fetch") and _transient(result)
+                and github_app.retry(attempt, "repository read failed")):
+            return result
+        attempt += 1
 
 
 def freeze(cfg, work, target, answer, env, checked):
@@ -165,15 +182,20 @@ def send(cfg, target, oid, saved):
     url = push.DEST.format(owner=github_app.owner(cfg), name=name)
     ref = "refs/heads/" + branch
     token = github_app.token(cfg, name)
-    sent = _git(stage, "push", "--porcelain", url, oid + ":" + ref, token=token)
-    # Always check the server, including an earlier success followed by a lost acknowledgement.
-    head = _git(stage, "ls-remote", "--refs", url, ref, token=token)
-    if head.returncode or head.stdout.strip() != oid + "\t" + ref:
+    attempt = 0
+    while True:
+        sent = _git(stage, "push", "--porcelain", url, oid + ":" + ref, token=token)
+        # A lost acknowledgement may hide success. Never replay on an unreadable ref.
+        head = _git(stage, "ls-remote", "--refs", url, ref, token=token)
+        if not head.returncode and head.stdout.strip() == oid + "\t" + ref:
+            return f"Pushed and verified {target} at {oid}."
+        if not head.returncode and _transient(sent) and github_app.retry(attempt, "push interrupted"):
+            attempt += 1
+            continue
         if sent.returncode:
             raise PublishError("GitHub rejected the push or could not be reached. Check App access, "
                                "branch rules and remote history. No force push was attempted.")
         raise PublishError("Could not verify the reviewed commit on GitHub. Retry to confirm the branch.")
-    return f"Pushed and verified {target} at {oid}."
 
 def instruction(cfg, text):
     """Only submitted text can request publication. No model output or attachment is authority."""
@@ -190,6 +212,26 @@ def standing(cfg, lan=False):
                 and (not lan or settings.get("lan_prompt_targets")))
 
 
+def prompt_target(cfg, text, *, preview=False):
+    """Use one interpretation for the draft preview and the final submission."""
+    owner = github_app.owner(cfg)
+    requested, found = intent.resolve(owner, text)
+    if not found:
+        if requested:
+            raise PublishError("Push requested. Enter one GitHub destination as owner/repo@branch or select Keep local.")
+        return None
+    name, branch = found
+    repo = f"{owner}/{name}"
+    if preview and branch:
+        # Explicit drafts need no GitHub access until submission.
+        target = f"{repo}@{branch}"
+    else:
+        confirmed = suggest(cfg, repo)
+        target = confirmed if not branch else confirmed.split("@")[0] + "@" + branch
+    destination(cfg, target)
+    return target
+
+
 def intake(cfg, text, fields, *, lan=False, local=False):
     """Resolve and check the destination before any work is queued."""
     if not cfg["push"].get("github_app") or (lan and not cfg["push"].get("lan_prompt_targets")):
@@ -200,13 +242,7 @@ def intake(cfg, text, fields, *, lan=False, local=False):
         fields.update(push_target=None, push_mode="local", studio_service=None)
         return
     if keep and not target:
-        requested, found = intent.resolve(github_app.owner(cfg), text)
-        if requested and not found:
-            raise PublishError("Push requested. Enter one GitHub destination as owner/repo@branch or select Keep local.")
-        if found:
-            name, branch = found
-            confirmed = suggest(cfg, f"{github_app.owner(cfg)}/{name}")
-            target = confirmed if not branch else confirmed.split("@")[0] + "@" + branch
+        target = prompt_target(cfg, text)
     elif keep and target:
         name, _ = destination(cfg, target)
         github_app.installation(cfg, name)
